@@ -1,7 +1,7 @@
 // src/core/WorldRegistry.js
 import { S, clamp } from './State.js';
 import { scene } from './SceneManager.js';
-import { createBlockMaterial, syncBoxMaterialTiling, setMeshFrontSprite, createHaloSprite } from './TextureFactory.js';
+import { createBlockMaterial, syncBoxMaterialTiling, setMeshFrontSprite, createHaloSprite, _placeholderBlockMat, createParametricRoundedBoxGeometry, applyRoundedBoxShader, getSharedBevelDepthMaterial, getSharedFluffyGasBoxGeometry, applyFluffyGasShader, isBlockFoliageMatte } from './TextureFactory.js';
 import { makeTagSprite, updateTag, updateGroupRootHitbox } from './CharacterRig.js';
 import { createDefaultParticleData, clearAllParticles } from './ParticleSystem.js';
 import { createDefaultScriptData, resetAllScriptsRuntime, compileSandboxedScript, ensureScriptContainer } from './ScriptEngine.js';
@@ -22,6 +22,9 @@ import {
   resetAllMediaRuntime,
   collectMediaAmbilightCandidates
 } from './MediaSystem.js';
+import { debugSetLightStats } from './DebugProfiler.js';
+import { resetRenderBatcher } from './RenderBatcher.js';
+import { clearSurfaceFoliageRuntime, markFoliageDirty } from './SurfaceFoliage.js';
 
 const MAX_ACTIVE_POINT_LIGHTS = 12;
 const pointLightPool = [];
@@ -76,10 +79,32 @@ export function syncSceneVisibilityForMode(mode = S.state) {
     if (!emp) continue;
     if (emp.helper) emp.helper.visible = isEdit && !emp.isDisabled && !emp.editorHidden;
   }
+
+  const syncCharPick = ent => {
+    if (!ent || !ent.rig) return;
+    if (ent.rig.charPickMesh) ent.rig.charPickMesh.visible = isEdit;
+  };
+  syncCharPick(S.player);
+  syncCharPick(S.archangelEnt);
+  for (let i = 0; i < (S.customNPCs || []).length; i++) syncCharPick(S.customNPCs[i]);
+  for (let i = 0; i < (S.queueLine || []).length; i++) {
+    const q = S.queueLine[i];
+    syncCharPick(q);
+    if (isEdit && q) {
+      if (q.tag) q.tag.visible = true;
+      if (q.rig && q._lodShadow === false) {
+        q._lodShadow = true;
+        q.rig.legL.castShadow = q.rig.legR.castShadow = q.rig.torso.castShadow =
+          q.rig.armL.castShadow = q.rig.armR.castShadow = q.rig.head.castShadow = true;
+      }
+    }
+  }
+  markFoliageDirty();
 }
 
-export function createBlockPivotHelperMesh() {
-  const g = new THREE.Group();
+let _cachedPivotResources = null;
+function getSharedPivotResources() {
+  if (_cachedPivotResources) return _cachedPivotResources;
   const mkMat = (col, op = 0.9) =>
     new THREE.MeshBasicMaterial({
       color: col,
@@ -88,16 +113,34 @@ export function createBlockPivotHelperMesh() {
       transparent: true,
       opacity: op
     });
+  _cachedPivotResources = {
+    coreGeo: new THREE.OctahedronGeometry(0.09, 0),
+    ringGeo: new THREE.TorusGeometry(0.16, 0.012, 8, 24),
+    axXGeo: new THREE.BoxGeometry(0.26, 0.02, 0.02),
+    axYGeo: new THREE.BoxGeometry(0.02, 0.26, 0.02),
+    axZGeo: new THREE.BoxGeometry(0.02, 0.02, 0.26),
+    coreMat: mkMat('#56f0ff', 0.92),
+    ringMat: mkMat('#ffffff', 0.75),
+    axXMat: mkMat('#ff4757', 0.9),
+    axYMat: mkMat('#00e676', 0.9),
+    axZMat: mkMat('#00d2ff', 0.9)
+  };
+  return _cachedPivotResources;
+}
 
-  const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), mkMat('#56f0ff', 0.92));
-  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.012, 8, 24), mkMat('#ffffff', 0.75));
+export function createBlockPivotHelperMesh() {
+  const r = getSharedPivotResources();
+  const g = new THREE.Group();
+
+  const core = new THREE.Mesh(r.coreGeo, r.coreMat);
+  const ring = new THREE.Mesh(r.ringGeo, r.ringMat);
   g.add(core, ring);
 
-  const axX = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.02, 0.02), mkMat('#ff4757', 0.9));
+  const axX = new THREE.Mesh(r.axXGeo, r.axXMat);
   axX.position.x = 0.13;
-  const axY = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.26, 0.02), mkMat('#00e676', 0.9));
+  const axY = new THREE.Mesh(r.axYGeo, r.axYMat);
   axY.position.y = 0.13;
-  const axZ = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 0.26), mkMat('#00d2ff', 0.9));
+  const axZ = new THREE.Mesh(r.axZGeo, r.axZMat);
   axZ.position.z = 0.13;
   g.add(axX, axY, axZ);
 
@@ -111,14 +154,18 @@ export function createBlockPivotHelperMesh() {
 let _cachedWedgeGeo = null;
 function getWedgeGeometry() {
   if (_cachedWedgeGeo) return _cachedWedgeGeo;
+  const b = 0.04;
   const shape = new THREE.Shape();
-  shape.moveTo(-0.5, -0.5);
-  shape.lineTo(0.5, -0.5);
-  shape.lineTo(-0.5, 0.5);
+  shape.moveTo(-0.5 + b, -0.5 + b);
+  shape.lineTo(0.5 - b * 1.4, -0.5 + b);
+  shape.lineTo(-0.5 + b, 0.5 - b * 1.4);
   shape.closePath();
   const geo = new THREE.ExtrudeGeometry(shape, {
-    depth: 1,
-    bevelEnabled: false,
+    depth: 1 - b * 2,
+    bevelEnabled: true,
+    bevelThickness: b,
+    bevelSize: b,
+    bevelSegments: 2,
     steps: 1
   });
   geo.center();
@@ -127,16 +174,46 @@ function getWedgeGeometry() {
   return geo;
 }
 
+let _cachedCylGeo = null;
+function getBeveledCylinderGeometry() {
+  if (_cachedCylGeo) return _cachedCylGeo;
+  const r = 0.5, hh = 0.5, b = 0.045;
+  const pts = [
+    new THREE.Vector2(0, -hh),
+    new THREE.Vector2(r - b, -hh),
+    new THREE.Vector2(r - b * 0.29, -hh + b * 0.29),
+    new THREE.Vector2(r, -hh + b),
+    new THREE.Vector2(r, hh - b),
+    new THREE.Vector2(r - b * 0.29, hh - b * 0.29),
+    new THREE.Vector2(r - b, hh),
+    new THREE.Vector2(0, hh)
+  ];
+  const geo = new THREE.LatheGeometry(pts, 20);
+  geo.parameters = { radiusTop: r, radiusBottom: r, height: 1 };
+  geo.computeVertexNormals();
+  _cachedCylGeo = geo;
+  return geo;
+}
+
+const _cachedBlockGeometries = new Map();
+
 export function createBlockGeometryByShape(shape = 'box') {
-  if (shape === 'bbmodel') return new THREE.BufferGeometry();
-  if (shape === 'none') return new THREE.SphereGeometry(0.28, 8, 8);
-  if (shape === 'cylinder') return new THREE.CylinderGeometry(0.5, 0.5, 1, 20);
-  if (shape === 'sphere') return new THREE.SphereGeometry(0.5, 20, 16);
-  if (shape === 'cone') return new THREE.ConeGeometry(0.5, 1, 20);
-  if (shape === 'torus') return new THREE.TorusGeometry(0.36, 0.14, 12, 24);
-  if (shape === 'plane') return new THREE.BoxGeometry(1, 0.08, 1);
-  if (shape === 'wedge') return getWedgeGeometry();
-  return new THREE.BoxGeometry(1, 1, 1);
+  const key = shape || 'box';
+  let geo = _cachedBlockGeometries.get(key);
+  if (geo) return geo;
+
+  if (key === 'bbmodel') geo = new THREE.BufferGeometry();
+  else if (key === 'none') geo = new THREE.SphereGeometry(0.28, 8, 8);
+  else if (key === 'cylinder') geo = getBeveledCylinderGeometry();
+  else if (key === 'sphere') geo = new THREE.SphereGeometry(0.5, 20, 16);
+  else if (key === 'cone') geo = new THREE.ConeGeometry(0.5, 1, 20);
+  else if (key === 'torus') geo = new THREE.TorusGeometry(0.36, 0.14, 12, 24);
+  else if (key === 'plane') geo = createParametricRoundedBoxGeometry(1, 0.08, 1, 0);
+  else if (key === 'wedge') geo = getWedgeGeometry();
+  else geo = createParametricRoundedBoxGeometry(1, 1, 1, 0);
+
+  _cachedBlockGeometries.set(key, geo);
+  return geo;
 }
 
 export function createDefaultLightData(defaultColor = '#56f0ff', autoVisual = false) {
@@ -398,10 +475,14 @@ export function ensureBlockComponents(box, opts = {}) {
       soundEmitter: {
         enabled: Boolean(box.soundEmitterData),
         collapsed: false
+      },
+      foliage: {
+        enabled: Boolean(box.foliageData),
+        collapsed: false
       }
     };
   } else {
-    const keys = ['geometry', 'visual', 'physics', 'interaction', 'motion', 'signal', 'cost', 'item', 'spawner', 'sound', 'script', 'mediaScreen', 'soundEmitter'];
+    const keys = ['geometry', 'visual', 'physics', 'interaction', 'motion', 'signal', 'cost', 'item', 'spawner', 'sound', 'script', 'mediaScreen', 'soundEmitter', 'foliage'];
     for (const k of keys) {
       if (!box.components[k]) {
         box.components[k] = { enabled: false, collapsed: false };
@@ -444,6 +525,19 @@ export function ensureBlockComponents(box, opts = {}) {
     box.surfaceType = box.components.visual?.surfaceType || (box.gold ? 'metal' : 'studs');
   }
   return box.components;
+}
+
+// Однократно переводит блок на гладкий пластик (smooth) при первом включении покрытия растительностью
+export function applyDefaultFoliageSurfaceOnce(box) {
+  if (!box || box.foliageDefaultSmoothApplied) return false;
+  box.foliageDefaultSmoothApplied = true;
+  const comps = ensureBlockComponents(box);
+  box.surfaceType = 'smooth';
+  box.gold = false;
+  if (comps.visual) {
+    comps.visual.surfaceType = 'smooth';
+  }
+  return true;
 }
 
 export function syncLegacyFieldsFromModular(box) {
@@ -552,11 +646,18 @@ export function syncBlockComponentsState(box) {
     box._bbmodelSig = '';
   }
 
+  const effMatterPre = hasPhys ? (box.matterState || 'solid') : 'solid';
   const targetShape = hasGeo ? (box.shape || 'box') : 'none';
-  if (box._appliedShape !== targetShape) {
-    box.m.geometry = createBlockGeometryByShape(targetShape);
-    box._appliedShape = targetShape;
+  const isBoxShape = targetShape === 'box' || targetShape === 'plane';
+  const targetGeoKey = (hasGeo && !isBBModel && effMatterPre === 'gas' && isBoxShape) ? 'gas_box' : targetShape;
+  if (box._appliedShape !== targetGeoKey) {
+    box.m.geometry = targetGeoKey === 'gas_box'
+      ? getSharedFluffyGasBoxGeometry()
+      : createBlockGeometryByShape(targetShape);
+    box._appliedShape = targetGeoKey;
   }
+  const effMatter = hasPhys ? (box.matterState || 'solid') : 'solid';
+  const isMatteFoliage = isBlockFoliageMatte(box);
 
   if (!hasGeo) {
     if (!box.emptyPivotHelper) {
@@ -583,13 +684,18 @@ export function syncBlockComponentsState(box) {
       box.emptyPivotHelper.visible = false;
     }
 
-    const effMatter = hasPhys ? (box.matterState || 'solid') : 'solid';
-    if (!hasVis) {
+      if (!hasVis) {
       box.m.material = new THREE.MeshStandardMaterial({
         color: 0xf1f5f9,
-        roughness: 0.42,
-        metalness: 0.05
+        roughness: isMatteFoliage ? 0.98 : 0.42,
+        metalness: isMatteFoliage ? 0.0 : 0.05
       });
+      if (isBoxShape && effMatter === 'gas') {
+        box.m.material.opacity = 0.78;
+        applyFluffyGasShader(box.m.material);
+      } else if (isBoxShape && effMatter !== 'liquid') {
+        applyRoundedBoxShader(box.m.material, { isCharacter: false, studTiling: false });
+      }
       box.m.castShadow = true;
       box.m.receiveShadow = true;
       setMeshFrontSprite(box.m, null);
@@ -604,11 +710,17 @@ export function syncBlockComponentsState(box) {
         const isTransp = effMatter !== 'solid';
         box.m.material = new THREE.MeshStandardMaterial({
           color: col,
-          roughness: 0.28,
-          metalness: 0.08,
+          roughness: isMatteFoliage ? 0.98 : 0.28,
+          metalness: isMatteFoliage ? 0.0 : 0.08,
           transparent: isTransp,
-          opacity: effMatter === 'liquid' ? 0.72 : (effMatter === 'gas' ? 0.55 : 1.0)
+          opacity: effMatter === 'liquid' ? 0.72 : (effMatter === 'gas' ? 0.78 : 1.0)
         });
+        if (isBoxShape && effMatter === 'gas') {
+          box.m.material.opacity = 0.78;
+          applyFluffyGasShader(box.m.material);
+        } else if (isBoxShape && effMatter !== 'liquid') {
+          applyRoundedBoxShader(box.m.material, { isCharacter: false, studTiling: false });
+        }
       } else if (surf === 'glass') {
         box.m.material = new THREE.MeshStandardMaterial({
           color: col,
@@ -617,6 +729,12 @@ export function syncBlockComponentsState(box) {
           transparent: true,
           opacity: 0.45
         });
+        if (isBoxShape && effMatter === 'gas') {
+          box.m.material.opacity = 0.78;
+          applyFluffyGasShader(box.m.material);
+        } else if (isBoxShape && effMatter !== 'liquid') {
+          applyRoundedBoxShader(box.m.material, { isCharacter: false, studTiling: false });
+        }
       } else if (surf === 'neon') {
         box.m.material = new THREE.MeshStandardMaterial({
           color: col,
@@ -625,6 +743,12 @@ export function syncBlockComponentsState(box) {
           roughness: 0.15,
           metalness: 0.0
         });
+        if (isBoxShape && effMatter === 'gas') {
+          box.m.material.opacity = 0.78;
+          applyFluffyGasShader(box.m.material);
+        } else if (isBoxShape && effMatter !== 'liquid') {
+          applyRoundedBoxShader(box.m.material, { isCharacter: false, studTiling: false });
+        }
       } else {
         box.m.material = createBlockMaterial(
           col,
@@ -632,7 +756,9 @@ export function syncBlockComponentsState(box) {
           Math.max(0.5, box.d / 2),
           surf === 'metal',
           null,
-          effMatter
+          effMatter,
+          isBoxShape,
+          isMatteFoliage
         );
         syncBoxMaterialTiling(box.m, box.w, box.h, box.d);
       }
@@ -641,6 +767,10 @@ export function syncBlockComponentsState(box) {
       setMeshFrontSprite(box.m, box.customTexDataURL || null);
     }
   }
+
+  box.m.customDepthMaterial = (hasGeo && !isBBModel && isBoxShape && effMatter === 'solid')
+    ? getSharedBevelDepthMaterial(false)
+    : undefined;
 
   if (isBBModel) {
     box.m.material = new THREE.MeshBasicMaterial({
@@ -665,6 +795,7 @@ export function syncBlockComponentsState(box) {
   if (box.haloSprite) box.haloSprite.visible = vis;
   if (box.emptyPivotHelper) box.emptyPivotHelper.visible = isEdit && vis && !hasGeo;
   syncBlockMediaVisuals(box);
+  markFoliageDirty();
 }
 
 function ensurePointLightPool() {
@@ -925,12 +1056,19 @@ export function updateWorldLights(camPos) {
       pl.position.set(0, -9999, 0);
     }
   }
+  debugSetLightStats(
+    Math.min(pointCandidates.length, MAX_ACTIVE_POINT_LIGHTS),
+    pointCandidates.length,
+    MAX_ACTIVE_POINT_LIGHTS
+  );
 }
 
 export function clearWorld() {
+  resetRenderBatcher();
   clearAllParticles();
   clearAllStatusEffectVisuals();
   clearSurfaceWeatherLayer();
+  clearSurfaceFoliageRuntime();
   clearAllMediaRuntime();
   clearStudioMotionHelpers();
   for (const pl of pointLightPool) {
@@ -979,6 +1117,9 @@ export function addSceneBlock(opts) {
     liquidDrag = 3.5,
     liquidTemp = 'neutral',
     effectSource = 'none',
+    tempSourceEnabled = false,
+    tempSourceTempC = null,
+    tempSourceRadius = null,
     isFlammable = false,
     takesFireDamage = false,
     maxFireHp = 100,
@@ -1003,6 +1144,8 @@ export function addSceneBlock(opts) {
     mediaScreenData = null,
     soundEmitterData = null,
     bbmodelData = null,
+    foliageData = null,
+    foliageDefaultSmoothApplied = false,
     isRawEmpty = false,
     isRawPrimitive = false,
     label = 'Блок',
@@ -1016,16 +1159,7 @@ export function addSceneBlock(opts) {
     ? colorHex
     : '#' + new THREE.Color(colorHex).getHexString();
 
-  const mat = createBlockMaterial(
-    normalizedHex,
-    w / 2.2,
-    d / 2.2,
-    gold,
-    null,
-    matterState
-  );
-
-  const m = new THREE.Mesh(geo, mat);
+  const m = new THREE.Mesh(geo, _placeholderBlockMat);
   m.scale.set(w, h, d);
   m.position.set(x, y - h / 2, z);
   m.castShadow = matterState === 'solid';
@@ -1086,6 +1220,13 @@ export function addSceneBlock(opts) {
     liquidDrag: clamp(Number(liquidDrag) || 3.5, 0.1, 30),
     liquidTemp: liquidTemp || 'neutral',
     effectSource: effectSource || 'none',
+    tempSourceEnabled: Boolean(tempSourceEnabled),
+    tempSourceTempC: (tempSourceTempC !== null && tempSourceTempC !== undefined && tempSourceTempC !== '')
+      ? clamp(Number(tempSourceTempC), -270, 270)
+      : null,
+    tempSourceRadius: (tempSourceRadius !== null && tempSourceRadius !== undefined && tempSourceRadius !== '')
+      ? clamp(Number(tempSourceRadius), 1, 80)
+      : null,
     isFlammable: Boolean(isFlammable),
     takesFireDamage: Boolean(takesFireDamage),
     maxFireHp: Math.max(10, Number(maxFireHp) || 100),
@@ -1131,6 +1272,8 @@ export function addSceneBlock(opts) {
     mediaScreenData: mediaScreenData ? JSON.parse(JSON.stringify(mediaScreenData)) : null,
     soundEmitterData: soundEmitterData ? JSON.parse(JSON.stringify(soundEmitterData)) : null,
     bbmodelData: bbmodelData ? JSON.parse(JSON.stringify(bbmodelData)) : null,
+    foliageData: foliageData ? JSON.parse(JSON.stringify(foliageData)) : null,
+    foliageDefaultSmoothApplied: Boolean(foliageDefaultSmoothApplied || foliageData),
     components: components ? JSON.parse(JSON.stringify(components)) : null,
     logicRuntime: {
       basePos: null,
@@ -1908,6 +2051,7 @@ export function rebuildPhysicsArrays() {
   }
 
   syncStudioMotionAndSignalHelpers();
+  markFoliageDirty();
 }
 
 export function addCheckpointBlock(x, y, z, stage, title, rewardCash, skipSpots = 0) {

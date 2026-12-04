@@ -4,15 +4,21 @@ import { scene, camera, hemi, setAtmosphericSkybox, getEffectiveSkyColors } from
 import { updateWeatherAudio, sfx } from './AudioEngine.js';
 import { emitParticleBurst } from './ParticleSystem.js';
 import {
+  applyCough,
   applyStatusEffect,
   applyWetness,
   dealExternalStatusDamage,
   ensureStatusEffects,
+  getActiveThermalSources,
   getEffectiveWorldTemperatureKey,
   getWorldTemperatureProfile,
   isTargetFlammable,
+  registerStatusEffectsHooks,
+  sampleThermalSourcesAt,
   triggerExternalStagger
 } from './StatusEffects.js';
+import { sampleGlobalOceanHeight } from './WaterAndOcean.js';
+import { getSharedFluffyGasBoxGeometry, applyFluffyGasShader } from './TextureFactory.js';
 
 // 4 базовых вещества осадков (+ Ясно)
 export const WEATHER_PROFILES = {
@@ -209,6 +215,7 @@ const ROOF_GRID_SIZE = 52;
 const ROOF_CELL_SIZE = 1.5;
 const ROOF_HALF_EXTENT = (ROOF_GRID_SIZE * ROOF_CELL_SIZE) * 0.5;
 const _roofHeightGrid = new Float32Array(ROOF_GRID_SIZE * ROOF_GRID_SIZE);
+const _precipStopGrid = new Float32Array(ROOF_GRID_SIZE * ROOF_GRID_SIZE);
 let _roofOriginX = 0;
 let _roofOriginZ = 0;
 let _roofRebuildTimer = 0;
@@ -219,6 +226,7 @@ function rebuildRoofHeightGrid(centerX, centerZ) {
   _roofOriginX = Math.floor(centerX / ROOF_CELL_SIZE) * ROOF_CELL_SIZE - ROOF_HALF_EXTENT;
   _roofOriginZ = Math.floor(centerZ / ROOF_CELL_SIZE) * ROOF_CELL_SIZE - ROOF_HALF_EXTENT;
   _roofHeightGrid.fill(-99999);
+  _precipStopGrid.fill(-99999);
 
   const minWorldX = _roofOriginX;
   const maxWorldX = _roofOriginX + ROOF_GRID_SIZE * ROOF_CELL_SIZE;
@@ -228,34 +236,35 @@ function rebuildRoofHeightGrid(centerX, centerZ) {
   const blocks = S.allBlocks;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (!b || b.isDisabled || b._depletedDisabled) continue;
-    if (b.matterState !== 'solid') continue;
+    if (!b || b.isDisabled || b._depletedDisabled || b._evaporated) continue;
+    const isSolid = b.matterState === 'solid';
+    const isLiquid = b.matterState === 'liquid';
+    if (!isSolid && !isLiquid) continue;
     if (b.logicRuntime && b.logicRuntime.ghostOpen) continue;
     if (b.components && !b.components.physics?.enabled) continue;
     if (b.x1 < minWorldX || b.x0 > maxWorldX || b.z1 < minWorldZ || b.z0 > maxWorldZ) continue;
 
-    // Небольшое расширение на 0.2м перекрывает стыки между стенами и крышей
-    const gx0 = clamp(Math.floor((b.x0 - 0.2 - _roofOriginX) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
-    const gx1 = clamp(Math.floor((b.x1 + 0.2 - _roofOriginX) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
-    const gz0 = clamp(Math.floor((b.z0 - 0.2 - _roofOriginZ) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
-    const gz1 = clamp(Math.floor((b.z1 + 0.2 - _roofOriginZ) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
+    const pad = isSolid ? 0.2 : 0.05;
+    const gx0 = clamp(Math.floor((b.x0 - pad - _roofOriginX) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
+    const gx1 = clamp(Math.floor((b.x1 + pad - _roofOriginX) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
+    const gz0 = clamp(Math.floor((b.z0 - pad - _roofOriginZ) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
+    const gz1 = clamp(Math.floor((b.z1 + pad - _roofOriginZ) / ROOF_CELL_SIZE), 0, ROOF_GRID_SIZE - 1);
 
     const topY = b.y1;
     if (!b.isRotated) {
       for (let gz = gz0; gz <= gz1; gz++) {
         const row = gz * ROOF_GRID_SIZE;
         for (let gx = gx0; gx <= gx1; gx++) {
-          if (topY > _roofHeightGrid[row + gx]) {
-            _roofHeightGrid[row + gx] = topY;
-          }
+          const idx = row + gx;
+          if (isSolid && topY > _roofHeightGrid[idx]) _roofHeightGrid[idx] = topY;
+          if (topY > _precipStopGrid[idx]) _precipStopGrid[idx] = topY;
         }
       }
     } else {
       const bx = b.m.position.x;
-      const by = b.m.position.y;
       const bz = b.m.position.z;
-      const padX = b.hx + 0.25;
-      const padZ = b.hz + 0.25;
+      const padX = b.hx + (isSolid ? 0.25 : 0.06);
+      const padZ = b.hz + (isSolid ? 0.25 : 0.06);
       for (let gz = gz0; gz <= gz1; gz++) {
         const wz = _roofOriginZ + (gz + 0.5) * ROOF_CELL_SIZE;
         const row = gz * ROOF_GRID_SIZE;
@@ -263,9 +272,9 @@ function rebuildRoofHeightGrid(centerX, centerZ) {
           const wx = _roofOriginX + (gx + 0.5) * ROOF_CELL_SIZE;
           _vRoofTmp.set(wx - bx, 0, wz - bz).applyQuaternion(b.invQuat);
           if (Math.abs(_vRoofTmp.x) <= padX && Math.abs(_vRoofTmp.z) <= padZ) {
-            if (topY > _roofHeightGrid[row + gx]) {
-              _roofHeightGrid[row + gx] = topY;
-            }
+            const idx = row + gx;
+            if (isSolid && topY > _roofHeightGrid[idx]) _roofHeightGrid[idx] = topY;
+            if (topY > _precipStopGrid[idx]) _precipStopGrid[idx] = topY;
           }
         }
       }
@@ -278,6 +287,20 @@ export function sampleRoofHeightAt(x, z) {
   const gz = Math.floor((z - _roofOriginZ) / ROOF_CELL_SIZE);
   if (gx < 0 || gx >= ROOF_GRID_SIZE || gz < 0 || gz >= ROOF_GRID_SIZE) return -99999;
   return _roofHeightGrid[gz * ROOF_GRID_SIZE + gx];
+}
+
+// Высота остановки осадков (крыши + водные блоки + Глобальный Океан): снег никогда не проходит сквозь воду
+function samplePrecipStopHeightAt(x, z, timeSec = S.time || 0) {
+  const gx = Math.floor((x - _roofOriginX) / ROOF_CELL_SIZE);
+  const gz = Math.floor((z - _roofOriginZ) / ROOF_CELL_SIZE);
+  let stopY = (gx >= 0 && gx < ROOF_GRID_SIZE && gz >= 0 && gz < ROOF_GRID_SIZE)
+    ? _precipStopGrid[gz * ROOF_GRID_SIZE + gx]
+    : -99999;
+  if (S.worldSettings?.oceanSettings?.enabled) {
+    const oy = sampleGlobalOceanHeight(x, z, timeSec);
+    if (oy > stopY) stopY = oy;
+  }
+  return stopY;
 }
 
 /**
@@ -304,6 +327,99 @@ export function isPointExposedToSky(x, y, z) {
   return true;
 }
 
+// Быстрый zero-allocation тест пересечения отрезка с твёрдым не-призрачным блоком (стена/закрытая дверь)
+export function isSegmentBlockedBySolid(x0, y0, z0, x1, y1, z1, ignoreBlock = null) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dz = z1 - z0;
+  const segLen = Math.hypot(dx, dy, dz);
+  if (segLen < 0.25) return false;
+
+  const minX = Math.min(x0, x1);
+  const maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1);
+  const maxY = Math.max(y0, y1);
+  const minZ = Math.min(z0, z1);
+  const maxZ = Math.max(z0, z1);
+
+  const invDx = Math.abs(dx) > 1e-6 ? 1 / dx : 1e9;
+  const invDy = Math.abs(dy) > 1e-6 ? 1 / dy : 1e9;
+  const invDz = Math.abs(dz) > 1e-6 ? 1 / dz : 1e9;
+
+  const blocks = S.allBlocks;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b === ignoreBlock || b.isDisabled || b._depletedDisabled || b._isCarriedByPlayer) continue;
+    if (b.matterState !== 'solid') continue;
+    if (b.logicRuntime && b.logicRuntime.ghostOpen) continue;
+    if (b.components && !b.components.physics?.enabled) continue;
+    if (b.x1 < minX || b.x0 > maxX || b.y1 < minY || b.y0 > maxY || b.z1 < minZ || b.z0 > maxZ) continue;
+
+    // Slab-тест (отступаем по концам, чтобы сам источник и тело игрока не считались стеной)
+    const tx1 = (b.x0 - x0) * invDx;
+    const tx2 = (b.x1 - x0) * invDx;
+    let tmin = Math.min(tx1, tx2);
+    let tmax = Math.max(tx1, tx2);
+
+    const ty1 = (b.y0 - y0) * invDy;
+    const ty2 = (b.y1 - y0) * invDy;
+    tmin = Math.max(tmin, Math.min(ty1, ty2));
+    tmax = Math.min(tmax, Math.max(ty1, ty2));
+
+    const tz1 = (b.z0 - z0) * invDz;
+    const tz2 = (b.z1 - z0) * invDz;
+    tmin = Math.max(tmin, Math.min(tz1, tz2));
+    tmax = Math.min(tmax, Math.max(tz1, tz2));
+
+    if (tmax >= Math.max(0.06, tmin) && tmin <= 0.94) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const _ENCL_DIRS = [
+  [1, 0], [-1, 0], [0, 1], [0, -1],
+  [0.7071, 0.7071], [-0.7071, 0.7071], [0.7071, -0.7071], [-0.7071, -0.7071]
+];
+
+/**
+ * Определяет, открыта ли точка небу, находится под навесом/крышей или в изолированной комнате (дом с закрытой дверью).
+ */
+export function evaluateEnclosureAt(x, y, z) {
+  const exposed = isPointExposedToSky(x, y + 1.65, z);
+  if (exposed) {
+    return { exposedToSky: true, roofed: false, enclosed: false, enclosureFactor: 0, shelterType: 'open' };
+  }
+  const rayY = y + 1.35;
+  const maxWallDist = 14.0;
+  let blockedDirs = 0;
+  for (let i = 0; i < 8; i++) {
+    const dir = _ENCL_DIRS[i];
+    if (isSegmentBlockedBySolid(x, rayY, z, x + dir[0] * maxWallDist, rayY, z + dir[1] * maxWallDist)) {
+      blockedDirs++;
+    }
+  }
+  const enclosed = blockedDirs >= 6;
+  const enclosureFactor = enclosed
+    ? clamp(0.55 + (blockedDirs - 5) * 0.15, 0.55, 1.0)
+    : clamp(0.22 + blockedDirs * 0.045, 0.22, 0.48);
+
+  return {
+    exposedToSky: false,
+    roofed: true,
+    enclosed,
+    enclosureFactor,
+    shelterType: enclosed ? 'enclosed' : 'roofed'
+  };
+}
+
+registerStatusEffectsHooks({
+  evaluateEnclosureAt,
+  sampleRoofHeightAt,
+  isSegmentBlockedBySolid
+});
+
 /* ---------- 2. ОБЛАКА (R6 / LEGO INSTANCED MESH + СПЛОШНАЯ ОБЛАЧНОСТЬ) ---------- */
 
 const CLOUD_COUNT = 180;
@@ -317,16 +433,39 @@ const _cloudDummy = new THREE.Object3D();
 
 function createRadialOvercastAlphaMap() {
   const cv = document.createElement('canvas');
-  cv.width = 128;
-  cv.height = 128;
+  cv.width = 256;
+  cv.height = 256;
   const ctx = cv.getContext('2d');
-  const g = ctx.createRadialGradient(64, 64, 14, 64, 64, 64);
-  g.addColorStop(0.0, '#ffffff');
-  g.addColorStop(0.55, '#ffffff');
-  g.addColorStop(0.82, '#666666');
-  g.addColorStop(1.0, '#000000');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 128, 128);
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, 256, 256);
+
+  let s = 4817;
+  const rand = () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; };
+  for (let i = 0; i < 120; i++) {
+    const ang = rand() * Math.PI * 2;
+    const rad = Math.sqrt(rand()) * 96;
+    const px = 128 + Math.cos(ang) * rad;
+    const py = 128 + Math.sin(ang) * rad;
+    const pr = 18 + rand() * 34;
+    const fall = clamp(1 - rad / 118, 0.05, 1.0);
+    const g = ctx.createRadialGradient(px, py, 2, px, py, pr);
+    g.addColorStop(0, `rgba(255,255,255,${(0.32 * fall).toFixed(2)})`);
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(px, py, pr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.globalCompositeOperation = 'destination-in';
+  const mask = ctx.createRadialGradient(128, 128, 22, 128, 128, 128);
+  mask.addColorStop(0.0, 'rgba(255,255,255,1)');
+  mask.addColorStop(0.62, 'rgba(255,255,255,0.92)');
+  mask.addColorStop(0.88, 'rgba(255,255,255,0.35)');
+  mask.addColorStop(1.0, 'rgba(255,255,255,0)');
+  ctx.fillStyle = mask;
+  ctx.fillRect(0, 0, 256, 256);
+
   const tex = new THREE.CanvasTexture(cv);
   tex.needsUpdate = true;
   return tex;
@@ -334,23 +473,27 @@ function createRadialOvercastAlphaMap() {
 
 function initCloudsSystem() {
   if (_cloudMesh) return;
-  const geo = new THREE.BoxGeometry(1, 1, 1);
-  _cloudMat = new THREE.MeshLambertMaterial({
-    color: 0xffffff,
-    transparent: true,
-    opacity: 0.92,
-    depthWrite: true,
-    fog: false
-  });
+  const geo = getSharedFluffyGasBoxGeometry();
+  _cloudMat = applyFluffyGasShader(
+    new THREE.MeshLambertMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.90,
+      depthWrite: false,
+      fog: false
+    }),
+    { softCornerRatio: 0.36 }
+  );
   _cloudMesh = new THREE.InstancedMesh(geo, _cloudMat, CLOUD_COUNT);
   _cloudMesh.frustumCulled = false;
   _cloudMesh.castShadow = false;
   _cloudMesh.receiveShadow = false;
+  _cloudMesh.renderOrder = 1;
   _cloudMesh.userData.noCollider = true;
   scene.add(_cloudMesh);
 
-  // Верхний сплошной слой для полной облачности с мягким радиальным затуханием к горизонту
-  const overGeo = new THREE.PlaneGeometry(960, 960);
+  // Верхний сплошной слой для полной облачности с мягкой облачной фактурой
+  const overGeo = new THREE.PlaneGeometry(980, 980);
   overGeo.rotateX(Math.PI / 2);
   _overcastMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
@@ -381,7 +524,7 @@ function initCloudsSystem() {
       z: (nextRand() - 0.5) * CLOUD_SPAN,
       yOff: (nextRand() - 0.5) * 8.5,
       w: 14 + nextRand() * 26,
-      h: 3.2 + nextRand() * 5.2,
+      h: 3.4 + nextRand() * 5.2,
       d: 12 + nextRand() * 24,
       driftSpd: 1.6 + nextRand() * 1.4,
       threshold
@@ -607,7 +750,7 @@ function initDistantPrecipSheets() {
       depthWrite: false,
       fog: true
     });
-    mat.customProgramCacheKey = () => `debix_dist_precip_v1_${i}`;
+    mat.customProgramCacheKey = () => 'debix_dist_precip_v1';
     mat.onBeforeCompile = shader => {
       shader.uniforms.uPrecipScroll = uScroll;
       shader.uniforms.uPrecipRepeat = uRepeat;
@@ -722,7 +865,7 @@ function respawnDrop(i, anchorX, anchorY, anchorZ, skyTopY, randomFillY = false)
   const rad = Math.pow(Math.random(), 0.65) * WEATHER_AREA_R;
   _dropX[i] = anchorX + Math.cos(ang) * rad;
   _dropZ[i] = anchorZ + Math.sin(ang) * rad;
-  const roofY = sampleRoofHeightAt(_dropX[i], _dropZ[i]);
+  const roofY = samplePrecipStopHeightAt(_dropX[i], _dropZ[i]);
   const floorY = Math.max(anchorY - 14, roofY);
   if (randomFillY && skyTopY > floorY + 1) {
     _dropY[i] = rnd(floorY + 0.5, skyTopY);
@@ -836,7 +979,11 @@ function updateWeatherAtmosphereAndMist(dt, anchorPos, substance, resolved, inte
     }
 
     // Не перебиваем подводный фильтр, если камера под водой
-    const camInLiquid = Boolean(S.player?.inLiquid && S.player?.currentLiquidBlock && camera.position.y < S.player.currentLiquidBlock.y1);
+    const camInOcean = Boolean(
+      S.worldSettings?.oceanSettings?.enabled &&
+      camera.position.y < sampleGlobalOceanHeight(camera.position.x, camera.position.z, S.time || 0)
+    );
+    const camInLiquid = camInOcean || Boolean(S.player?.inLiquid && S.player?.currentLiquidBlock && camera.position.y < S.player.currentLiquidBlock.y1);
     if (!camInLiquid) {
       scene.fog.color.copy(_smoothedFogColor);
       scene.fog.density = _smoothedFogDensity;
@@ -907,7 +1054,31 @@ function applyWeatherGameplayEffects(dt, substance, phase, resolved, intensity) 
 
   const affectEntityOrItem = (target, x, y, z, isLiving) => {
     if (!target || target.isDisabled || target._depletedDisabled || target._deadCooldown > 0 || target._permanentlyDead) return;
-    if (!isPointExposedToSky(x, y, z)) return;
+    const exposed = isPointExposedToSky(x, y, z);
+    if (!exposed) {
+      // Кровавый пар, кислотный туман и пепел задувают под открытый навес (но не в изолированную комнату)
+      if (isLiving && resolved.hasMist && (substance === 'blood' || substance === 'acid' || phase === 'ash')) {
+        const sh = evaluateEnclosureAt(x, y - 1.8, z);
+        if (!sh.enclosed) {
+          const driftMult = 0.55 * intensity;
+          if (substance === 'blood') {
+            applyWetness(target, 2.5 * driftMult * stepDt, 'blood');
+            target._mistNauseaAccum = (target._mistNauseaAccum || 0) + stepDt * (0.45 + driftMult * 0.55);
+            if (target._mistNauseaAccum >= 1.45) {
+              target._mistNauseaAccum = 0;
+              applyStatusEffect(target, 'nausea', 1);
+            }
+          } else if (substance === 'acid') {
+            if (Math.random() < clamp(0.18 * driftMult * stepDt, 0, 0.7)) {
+              applyStatusEffect(target, 'poison', 1, { maxStacks: 6 });
+            }
+          } else if (phase === 'ash') {
+            applyCough(target, 3.5, 0.7 * intensity);
+          }
+        }
+      }
+      return;
+    }
 
     const se = ensureStatusEffects(target);
 
@@ -941,9 +1112,26 @@ function applyWeatherGameplayEffects(dt, substance, phase, resolved, intensity) 
       }
     }
 
-    // 4. СНЕГ: работает как модификатор заморозки ТОЛЬКО при «Очень холодно» (freezing)
+    // 3.5. Локальное замораживание дождя в снег/град в зоне холодного источника
+    const gTempC = S.weatherRuntime?.globalTempC ?? 15;
+    const ptTempC = getActiveThermalSources().length > 0
+      ? sampleThermalSourcesAt(x, y, z, gTempC)
+      : gTempC;
+    const rainFrozenLocally = pInfo.kind === 'rain' && substance !== 'lava' && ptTempC <= -4;
+    if (rainFrozenLocally) {
+      if (isLiving && Math.random() < clamp(0.32 * intensity * stepDt, 0, 0.8)) {
+        applyStatusEffect(target, 'chill', 1);
+      }
+      // Мелкие льдинки/град при сильном источнике холода (<= -18°C)
+      if (isLiving && ptTempC <= -18 && Math.random() < clamp(0.26 * intensity * stepDt, 0, 0.7)) {
+        dealExternalStatusDamage(target, 2, { skipAutoRagdoll: true, damageSource: 'cold' });
+        if (target.isP) sfx.hailHit?.(0.7);
+      }
+    }
+
+    // 4. СНЕГ: работает как модификатор заморозки при «Очень холодно» (freezing) или в зоне сильного холода
     if (pInfo.kind === 'snow' && phase !== 'ash') {
-      if (effTemp === 'freezing') {
+      if (effTemp === 'freezing' || ptTempC <= -24) {
         const prob = clamp(0.22 * intensity * tempProf.freezeGainMult * stepDt, 0, 0.85);
         if (Math.random() < prob) {
           applyStatusEffect(target, 'freeze', 1, { maxStacks: isLiving ? 6 : 5 });
@@ -991,9 +1179,19 @@ function applyWeatherGameplayEffects(dt, substance, phase, resolved, intensity) 
       }
     }
 
-    // 7. КРОВАВЫЙ ТУМАН (при hot/hell дополнительно пачкает кровью)
-    if (substance === 'blood' && resolved.hasMist && isLiving) {
-      applyWetness(target, 4.5 * intensity * stepDt, 'blood');
+    // 7. КРОВАВЫЙ ПАР / ТУМАН -> тошнота; ВУЛКАНИЧЕСКИЙ ПЕПЕЛ -> кашель
+    if (isLiving) {
+      const isBloodSteam = substance === 'blood' && (resolved.hasMist || ptTempC >= 35);
+      if (isBloodSteam) {
+        applyWetness(target, 4.5 * intensity * stepDt, 'blood');
+        target._mistNauseaAccum = (target._mistNauseaAccum || 0) + stepDt * (0.65 + intensity * 0.75);
+        if (target._mistNauseaAccum >= 1.35) {
+          target._mistNauseaAccum = 0;
+          applyStatusEffect(target, 'nausea', 1);
+        }
+      } else if (phase === 'ash') {
+        applyCough(target, 4.5, 0.65 + intensity * 0.55);
+      }
     }
 
     // 8. ЛАВОВЫЙ ДОЖДЬ (быстро растапливает заморозку, затем поджигает горючих и живых)
@@ -1070,6 +1268,63 @@ function applyWeatherGameplayEffects(dt, substance, phase, resolved, intensity) 
 
       if (!isRelevant) continue;
       affectEntityOrItem(b, b.m.position.x, b.y1, b.m.position.z, false);
+    }
+  }
+
+  // 5. Визуальное превращение дождя в снег/град в зоне холодных источников
+  if (pInfo.kind === 'rain' && substance !== 'lava') {
+    const sources = getActiveThermalSources();
+    const pCol = substance === 'blood' ? '#fca5a5' : (substance === 'acid' ? '#86efac' : '#e0f2fe');
+    for (let i = 0; i < sources.length; i++) {
+      const src = sources[i];
+      if (src.tempC > -4) continue;
+      if (S.player && Math.hypot(src.x - S.player.x, src.z - S.player.z) > 46) continue;
+      const r = Math.min(src.radius, 14);
+      const count = Math.max(1, Math.round(2 + intensity * 3));
+      for (let k = 0; k < count; k++) {
+        const fx = src.x + rnd(-r * 0.85, r * 0.85);
+        const fz = src.z + rnd(-r * 0.85, r * 0.85);
+        const fy = src.y + rnd(2.2, 6.5);
+        if (!isPointExposedToSky(fx, fy, fz)) continue;
+        emitParticleBurst(fx, fy, fz, 1, {
+          preset: 'snow',
+          color: pCol,
+          sizeStart: src.tempC <= -20 ? 0.24 : 0.18,
+          sizeEnd: 0.12,
+          speed: src.tempC <= -20 ? 6.5 : 3.2,
+          dirX: 0,
+          dirY: -1,
+          dirZ: 0,
+          spread: 0.45,
+          gravity: -2.2,
+          rotSpeed: 3.0,
+          lifetime: 1.05
+        });
+      }
+    }
+  }
+
+  // 6. Пребывание внутри кровавых облаков -> тошнота; внутри вулканических облаков -> кашель
+  const cs = S.worldSettings?.cloudsSettings;
+  if (
+    cs &&
+    cs.enabled !== false &&
+    (S._effectiveCloudCoverage || 0) > 0.25 &&
+    (substance === 'blood' || substance === 'lava') &&
+    S.player &&
+    !S.playerDead
+  ) {
+    const cloudH = clamp(Number(cs.height) ?? 72, 16, 260);
+    if (Math.abs(S.player.y + 1.2 - cloudH) <= 7.5) {
+      if (substance === 'blood') {
+        S.player._cloudNauseaAccum = (S.player._cloudNauseaAccum || 0) + stepDt * (0.75 + intensity * 0.5);
+        if (S.player._cloudNauseaAccum >= 1.4) {
+          S.player._cloudNauseaAccum = 0;
+          applyStatusEffect(S.player, 'nausea', 1);
+        }
+      } else {
+        applyCough(S.player, 4.2, 0.8 + intensity * 0.45);
+      }
     }
   }
 }
@@ -1175,7 +1430,7 @@ export function updateWeatherAndClouds(dt) {
         respawnDrop(i, anchorPos.x, anchorPos.y, anchorPos.z, skyTopY, true);
       }
 
-      const roofY = sampleRoofHeightAt(_dropX[i], _dropZ[i]);
+      const roofY = samplePrecipStopHeightAt(_dropX[i], _dropZ[i]);
       const cutY = Math.max(anchorPos.y - 16, roofY + 0.15);
 
       if (_dropY[i] <= cutY) {
@@ -1208,4 +1463,11 @@ export function updateWeatherAndClouds(dt) {
 
   // Геймплейные эффекты погоды в режиме Игры
   applyWeatherGameplayEffects(dt, substance, phase, resolved, intensity);
+}
+
+export function prewarmWeatherAndClouds() {
+  initCloudsSystem();
+  initWeatherDrops();
+  initDistantPrecipSheets();
+  return [_cloudMesh, _overcastMesh, _weatherMesh, _distantPrecipGroup].filter(Boolean);
 }

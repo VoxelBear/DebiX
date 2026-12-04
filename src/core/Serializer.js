@@ -19,6 +19,7 @@ import {
   removeBlockHalo,
   syncSceneVisibilityForMode
 } from './WorldRegistry.js';
+import { syncWorldBevelSettings } from './TextureFactory.js';
 import {
   spawnCustomNPC,
   createDefaultNpcModules,
@@ -36,6 +37,8 @@ import { SandboxGame } from '../games/SandboxGame.js';
 import { toggleStudioMode, selectEditorObject } from '../studio/StudioController.js';
 import { spawnEmptyObject, clearEmptyObjects } from '../studio/HierarchyAndSpawn.js';
 import { normalizeWeatherSubstance } from './WeatherAndClouds.js';
+import { renderWaterDepthPass } from './WaterAndOcean.js';
+import { markFoliageDirty } from './SurfaceFoliage.js';
 
 export const GAME_MODES = {
   heaven_queue: HeavenQueueGame,
@@ -257,8 +260,14 @@ export function serializeSceneState() {
           colliderHeight: player.colliderHeight,
           walkSpeed: player.walkSpeed,
           jumpPower: player.jumpPower,
+          gait: player.gait || 'normal',
+          godModeAllowed: Boolean(player.godModeAllowed || S.worldSettings?.godModeAllowedLocal),
+          godModeActive: Boolean(player.godModeActive),
           weight: player.weight ?? 70,
           effectSource: player.effectSource || 'none',
+          tempSourceEnabled: Boolean(player.tempSourceEnabled),
+          tempSourceTempC: player.tempSourceTempC ?? null,
+          tempSourceRadius: player.tempSourceRadius ?? null,
           inventory: JSON.parse(JSON.stringify(player.inventory || [null, null, null, null, null, null])),
           carriedItem: player.carriedItem ? JSON.parse(JSON.stringify(player.carriedItem)) : null,
           handGripPoint: player.preset?.handGripPoint ? Object.assign({}, player.preset.handGripPoint) : null,
@@ -324,6 +333,9 @@ export function serializeSceneState() {
         liquidDrag: b.liquidDrag ?? 3.5,
         liquidTemp: b.liquidTemp || 'neutral',
         effectSource: b.effectSource || 'none',
+        tempSourceEnabled: Boolean(b.tempSourceEnabled),
+        tempSourceTempC: b.tempSourceTempC ?? null,
+        tempSourceRadius: b.tempSourceRadius ?? null,
         isFlammable: !!b.isFlammable,
         takesFireDamage: !!b.takesFireDamage,
         maxFireHp: b.maxFireHp ?? 100,
@@ -348,6 +360,8 @@ export function serializeSceneState() {
         lightData: b.lightData ? JSON.parse(JSON.stringify(b.lightData)) : null,
         scriptData: serializeCleanScriptData(b.scriptData),
         bbmodelData: b.bbmodelData ? JSON.parse(JSON.stringify(b.bbmodelData)) : null,
+        foliageData: b.foliageData ? JSON.parse(JSON.stringify(b.foliageData)) : null,
+        foliageDefaultSmoothApplied: Boolean(b.foliageDefaultSmoothApplied),
         logicData: b.logicData ? Object.assign({}, JSON.parse(JSON.stringify(b.logicData)), { unlocked: false }) : null,
         parentKey: b.parentKey || null,
         hierOrder: b.hierOrder || 0,
@@ -372,6 +386,9 @@ export function serializeSceneState() {
         jumpPower: n.jumpPower || 10.2,
         weight: n.weight ?? 70,
         effectSource: n.effectSource || 'none',
+        tempSourceEnabled: Boolean(n.tempSourceEnabled),
+        tempSourceTempC: n.tempSourceTempC ?? null,
+        tempSourceRadius: n.tempSourceRadius ?? null,
         equippedItem: n.equippedItem ? JSON.parse(JSON.stringify(n.equippedItem)) : null,
         aiModules: n.aiModules ? JSON.parse(JSON.stringify(n.aiModules)) : null,
         homeX: n.homeX ?? n.x,
@@ -423,9 +440,24 @@ export function loadSceneState(data, opts = {}) {
     };
     Object.assign(S.worldSettings, data.worldSettings);
     if (!S.worldSettings.worldTemperature) S.worldSettings.worldTemperature = 'normal';
+    if (S.worldSettings.godModeAllowedLocal === undefined) S.worldSettings.godModeAllowedLocal = false;
+    if (!S.worldSettings.godModeAllowedPeers || typeof S.worldSettings.godModeAllowedPeers !== 'object') {
+      S.worldSettings.godModeAllowedPeers = {};
+    }
     S.worldSettings.cloudsSettings = Object.assign(defClouds, S.worldSettings.cloudsSettings || {});
     S.worldSettings.weatherSettings = Object.assign(defWeather, S.worldSettings.weatherSettings || {});
     S.worldSettings.weatherSettings.type = normalizeWeatherSubstance(S.worldSettings.weatherSettings.type);
+    const defOcean = {
+      enabled: false, levelY: -1.5, preset: 'gentle', amplitude: 0.42,
+      waveSpeed: 1.30, waveScale: 0.11, color: '#28a8ff', deepColor: '#0c52d6',
+      opacity: 0.82, liquidTemp: 'neutral', buoyancy: 85, drag: 3.6
+    };
+    S.worldSettings.oceanSettings = Object.assign(defOcean, S.worldSettings.oceanSettings || {});
+    S.worldSettings.bevelSettings = Object.assign(
+      { enabled: true, radius: 0.08, charScale: 0.42 },
+      S.worldSettings.bevelSettings || {}
+    );
+    syncWorldBevelSettings();
     updateSkybox();
   }
   if (data.worldSettings?.worldScriptData) {
@@ -509,6 +541,8 @@ export function loadSceneState(data, opts = {}) {
       if (sb.soundData) box.soundData = JSON.parse(JSON.stringify(sb.soundData));
       if (sb.mediaScreenData) box.mediaScreenData = JSON.parse(JSON.stringify(sb.mediaScreenData));
       if (sb.soundEmitterData) box.soundEmitterData = JSON.parse(JSON.stringify(sb.soundEmitterData));
+      if (sb.foliageData) box.foliageData = JSON.parse(JSON.stringify(sb.foliageData));
+      box.foliageDefaultSmoothApplied = Boolean(sb.foliageDefaultSmoothApplied || sb.foliageData);
 
       box.m.scale.set(sb.w || 1, sb.h || 1, sb.d || 1);
       if (sb.cy !== undefined) {
@@ -543,6 +577,7 @@ export function loadSceneState(data, opts = {}) {
     }
     S.blockIdCounter = Math.max(S.blockIdCounter, maxBlkNum + 1);
     rebuildPhysicsArrays();
+    markFoliageDirty();
   }
 
   // Восстановление предметов и переносимых контейнеров в мире со всеми углами и масштабом
@@ -559,6 +594,9 @@ export function loadSceneState(data, opts = {}) {
         scaleY: sw.scaleY || 1,
         scaleZ: sw.scaleZ || 1,
         effectSource: sw.effectSource || sw.item?.effectSource || 'none',
+        tempSourceEnabled: Boolean(sw.tempSourceEnabled ?? sw.item?.tempSourceEnabled),
+        tempSourceTempC: sw.tempSourceTempC ?? sw.item?.tempSourceTempC ?? null,
+        tempSourceRadius: sw.tempSourceRadius ?? sw.item?.tempSourceRadius ?? null,
         isFlammable: Boolean(sw.isFlammable ?? sw.item?.isFlammable),
         takesFireDamage: Boolean(sw.takesFireDamage ?? sw.item?.takesFireDamage)
       });
@@ -606,8 +644,14 @@ export function loadSceneState(data, opts = {}) {
       colliderHeight: pd.colliderHeight || 2.5,
       walkSpeed: pd.walkSpeed || 7.6,
       jumpPower: pd.jumpPower || 10.2,
+      gait: pd.gait || 'normal',
+      godModeAllowed: Boolean(pd.godModeAllowed || S.worldSettings?.godModeAllowedLocal),
+      godModeActive: Boolean(pd.godModeActive && (pd.godModeAllowed || S.worldSettings?.godModeAllowedLocal)),
       weight: pd.weight ?? 70,
       effectSource: pd.effectSource || 'none',
+      tempSourceEnabled: Boolean(pd.tempSourceEnabled),
+      tempSourceTempC: pd.tempSourceTempC ?? null,
+      tempSourceRadius: pd.tempSourceRadius ?? null,
       inventory: Array.isArray(pd.inventory)
         ? pd.inventory.map(it => (it ? normalizeItemData(it) : null))
         : [null, null, null, null, null, null],
@@ -936,6 +980,7 @@ export async function exportPlayOnlyBuild() {
       hudCss,
       stateJs,
       sceneJs,
+      debugProfJs,
       texJs,
       particleJs,
       audioJs,
@@ -943,8 +988,12 @@ export async function exportPlayOnlyBuild() {
       mediaScreenUiJs,
       statusFxJs,
       weatherJs,
+      waterAndOceanJs,
       surfaceWeatherVisJs,
       surfaceWeatherJs,
+      renderBatcherJs,
+      surfaceFoliageJs,
+      liquidCameraFilterJs,
       rigJs,
       worldJs,
       entityJs,
@@ -956,6 +1005,7 @@ export async function exportPlayOnlyBuild() {
       fetchText('./css/hud.css'),
       fetchText('./src/core/State.js'),
       fetchText('./src/core/SceneManager.js'),
+      fetchText('./src/core/DebugProfiler.js'),
       fetchText('./src/core/TextureFactory.js'),
       fetchText('./src/core/ParticleSystem.js'),
       fetchText('./src/core/AudioEngine.js'),
@@ -963,8 +1013,12 @@ export async function exportPlayOnlyBuild() {
       fetchText('./src/core/MediaScreenUI.js'),
       fetchText('./src/core/StatusEffects.js'),
       fetchText('./src/core/WeatherAndClouds.js'),
+      fetchText('./src/core/WaterAndOcean.js'),
       fetchText('./src/core/SurfaceWeatherVisuals.js'),
       fetchText('./src/core/SurfaceWeatherLayer.js'),
+      fetchText('./src/core/RenderBatcher.js'),
+      fetchText('./src/core/SurfaceFoliage.js'),
+      fetchText('./src/player/LiquidCameraFilter.js'),
       fetchText('./src/core/CharacterRig.js'),
       fetchText('./src/core/WorldRegistry.js'),
       fetchText('./src/core/EntityManager.js'),
@@ -983,6 +1037,7 @@ export async function exportPlayOnlyBuild() {
     const bundledRuntimeJS = [
       stateJs,
       sceneJs,
+      debugProfJs,
       texJs,
       particleJs,
       audioJs,
@@ -990,8 +1045,12 @@ export async function exportPlayOnlyBuild() {
       mediaScreenUiJs,
       statusFxJs,
       weatherJs,
+      waterAndOceanJs,
       surfaceWeatherVisJs,
       surfaceWeatherJs,
+      renderBatcherJs,
+      surfaceFoliageJs,
+      liquidCameraFilterJs,
       rigJs,
       worldJs,
       entityJs,
@@ -1064,6 +1123,9 @@ export async function exportPlayOnlyBuild() {
               hp: pd.hp || 100, maxHp: pd.maxHp || 100, baseMaxHp: pd.maxHp || 100, meleeDamage: pd.meleeDamage || 25,
               colliderRadius: pd.colliderRadius || 0.42, colliderHeight: pd.colliderHeight || 2.5,
               walkSpeed: pd.walkSpeed || 7.6, jumpPower: pd.jumpPower || 10.2,
+              gait: pd.gait || 'normal',
+              godModeAllowed: Boolean(pd.godModeAllowed || S.worldSettings?.godModeAllowedLocal),
+              godModeActive: Boolean(pd.godModeActive && (pd.godModeAllowed || S.worldSettings?.godModeAllowedLocal)),
               inventory: Array.isArray(pd.inventory) ? pd.inventory.map(it => it ? normalizeItemData(it) : null) : [null,null,null,null,null,null],
               carriedItem: pd.carriedItem ? normalizeItemData(pd.carriedItem) : null
             });
@@ -1124,6 +1186,12 @@ export async function exportPlayOnlyBuild() {
 
         addEventListener('keydown', e => {
           S.keys[e.code] = true;
+          if (e.code === 'F8' && !e.repeat) {
+            e.preventDefault();
+            if (e.shiftKey) { if (!S.debugProfiler?.enabled) toggleDebugProfiler(true); toggleDebugCompactMode(); }
+            else toggleDebugProfiler();
+            return;
+          }
           if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code) && S.state === 'play') e.preventDefault();
           if (e.code === 'KeyE') {
             if (S.player && S.player.carriedItem) { dropHeldOrCarriedItem(S.player, 1.4); return; }
@@ -1242,12 +1310,15 @@ export async function exportPlayOnlyBuild() {
         let menuAngle = 0, lastTime = performance.now();
         function loop(now) {
           const dt = Math.min(0.05, (now - lastTime) / 1000); lastTime = now;
+          debugBeginFrame(now);
           if (S.state === 'play') update(dt);
-          updateWeatherAndClouds(dt);
-          updateSurfaceWeatherLayer(dt);
-          updateParticles(dt);
-          updateAllPets(dt);
-          updateMediaSystem(dt);
+          let _t = debugBegin('weather'); updateWeatherAndClouds(dt); debugEnd('weather', _t);
+          _t = debugBegin('surfaceWeather'); updateSurfaceWeatherLayer(dt); debugEnd('surfaceWeather', _t);
+          _t = debugBegin('water'); updateWaterAndOcean(dt); debugEnd('water', _t);
+          _t = debugBegin('foliage'); updateSurfaceFoliage(dt); debugEnd('foliage', _t);
+          _t = debugBegin('particles'); updateParticles(dt); debugEnd('particles', _t);
+          _t = debugBegin('pets'); updateAllPets(dt); debugEnd('pets', _t);
+          _t = debugBegin('media'); updateMediaSystem(dt); debugEnd('media', _t);
           if (S.state === 'play' && S.player) {
             syncPlayCameraToPlayer(S.player, dt);
           } else {
@@ -1256,8 +1327,10 @@ export async function exportPlayOnlyBuild() {
             camera.lookAt(0, 6, -40);
           }
           skyDome.position.copy(camera.position);
-          updateWorldLights(camera.position);
-          renderer.render(scene, camera);
+          renderPhysicsConstraintsVisuals();
+          _t = debugBegin('lights'); updateWorldLights(camera.position); debugEnd('lights', _t);
+          _t = debugBegin('render'); updateRenderBatcher(); renderWaterDepthPass(renderer, scene, camera); renderer.render(scene, camera); debugRecordRenderStats(); debugEnd('render', _t);
+          debugEndFrame(now);
           requestAnimationFrame(loop);
         }
         requestAnimationFrame(loop);

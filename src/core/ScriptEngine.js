@@ -45,6 +45,7 @@ import {
   getBlockAudioLevel,
   getCurrentScreenTrackInfo
 } from './MediaSystem.js';
+import { debugRecordScriptSample } from './DebugProfiler.js';
 
 const MAX_LOOP_ITERATIONS_PER_CALL = 5000;
 const MAX_FRAME_BUDGET_MS = 3.5;
@@ -1688,6 +1689,7 @@ function invokeSafeHook(scriptEntry, hookName, selfFacade, arg2, apiBridge, sour
       fn(selfFacade, arg2, apiBridge);
     }
     const elapsed = performance.now() - t0;
+    debugRecordScriptSample(sourceLabel, scriptEntry.name, hookName, elapsed);
     if (elapsed > MAX_FRAME_BUDGET_MS * 2.5) {
       throw new Error(`Превышен лимит времени кадра (${elapsed.toFixed(1)} мс > ${(MAX_FRAME_BUDGET_MS * 2.5).toFixed(1)} мс)`);
     }

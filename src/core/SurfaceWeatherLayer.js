@@ -5,7 +5,6 @@ import { emitParticleBurst } from './ParticleSystem.js';
 import {
   tickSurfaceWeatherVisualsTime,
   setSurfaceWeatherSkyColors,
-  patchLiquidBlockReflectionMaterial,
   rebuildSurfacePrecipitationMeshes,
   updateBlockSurfaceCoatings,
   sampleBlockSnowCoatAt,
@@ -15,10 +14,18 @@ import {
 } from './SurfaceWeatherVisuals.js';
 import { sfx } from './AudioEngine.js';
 import {
+  patchStylizedWaterMaterial,
+  setWaterAndOceanSkyColors,
+  clearWaterAndOceanRuntime
+} from './WaterAndOcean.js';
+import {
   getEffectiveWorldTemperatureKey,
+  applyCough,
   applyWetness,
   applyStatusEffect,
-  dealExternalStatusDamage
+  dealExternalStatusDamage,
+  getActiveThermalSources,
+  sampleThermalSourcesAt
 } from './StatusEffects.js';
 import {
   WEATHER_PHASES,
@@ -42,12 +49,14 @@ export function registerSurfaceWeatherHooks(hooks = {}) {
 // Хранилище разреженных ячеек поверхности: "gx,gz" -> Cell
 const _cells = new Map();
 let _simAccum = 0;
+let _simParity = 0;
 let _geoRefreshTick = 0;
 let _lastBlockCount = -1;
 let _steamSoundCd = 0;
 
 const _vSurfLocal = new THREE.Vector3();
 let _surfVisualDirty = false;
+let _lastFootVisualRebuildAt = 0;
 let _surfBoilSoundCd = 0;
 const _surfSkyColTmp = new THREE.Color();
 const _surfSkyHorizTmp = new THREE.Color();
@@ -170,10 +179,13 @@ function getOrCreateCell(gx, gz, surf) {
   return cell;
 }
 
-function triggerGroundSteamReaction(wx, wy, wz, anchorPos) {
+function triggerGroundSteamReaction(wx, wy, wz, anchorPos, steamSubstance = 'water') {
+  const isBlood = steamSubstance === 'blood';
+  const isAcid = steamSubstance === 'acid';
+  const steamCol = isBlood ? '#b91c1c' : (isAcid ? '#4ade80' : '#e2f1ff');
   emitParticleBurst(wx, wy + 0.15, wz, 3, {
     preset: 'smoke',
-    color: '#e2f1ff',
+    color: steamCol,
     sizeStart: 0.45,
     sizeEnd: 1.25,
     speed: 1.8,
@@ -181,6 +193,17 @@ function triggerGroundSteamReaction(wx, wy, wz, anchorPos) {
     gravity: 2.2,
     lifetime: 0.85
   });
+  if (isBlood && S.state === 'play') {
+    const checkNear = ent => {
+      if (!ent || ent.isDisabled || ent._deadCooldown > 0 || ent._permanentlyDead) return;
+      if (ent.isP && S.playerDead) return;
+      if (Math.hypot(ent.x - wx, ent.z - wz) <= 3.6 && Math.abs(ent.y - wy) <= 3.0) {
+        applyStatusEffect(ent, 'nausea', 1);
+      }
+    };
+    if (S.player) checkNear(S.player);
+    for (let i = 0; i < S.customNPCs.length; i++) checkNear(S.customNPCs[i]);
+  }
   if (_steamSoundCd <= 0 && anchorPos) {
     const d = Math.hypot(wx - anchorPos.x, wz - anchorPos.z);
     if (d < 22) {
@@ -211,7 +234,8 @@ function depositPrecipitationOnCell(cell, substance, phase, intensity, stepDt, a
         cell.liquidDepth = Math.max(0, cell.liquidDepth - amt * 2.8);
         cell.frozenRatio = Math.max(0, cell.frozenRatio - 0.5);
       }
-      if (Math.random() < 0.45) triggerGroundSteamReaction(cell.wx, cell.baseY, cell.wz, anchorPos);
+      const vaporType = cell.liquidDepth > 0.01 ? cell.liquidSubstance : (cell.snowSubstance || 'water');
+      if (Math.random() < 0.45) triggerGroundSteamReaction(cell.wx, cell.baseY, cell.wz, anchorPos, vaporType);
       return;
     }
     cell.liquidSubstance = 'lava';
@@ -229,7 +253,7 @@ function depositPrecipitationOnCell(cell, substance, phase, intensity, stepDt, a
       cell.liquidDepth = 0;
       cell.liquidSubstance = substance;
     }
-    if (Math.random() < 0.45) triggerGroundSteamReaction(cell.wx, cell.baseY, cell.wz, anchorPos);
+    if (Math.random() < 0.45) triggerGroundSteamReaction(cell.wx, cell.baseY, cell.wz, anchorPos, substance);
     return;
   }
 
@@ -258,12 +282,26 @@ function depositPrecipitationOnCell(cell, substance, phase, intensity, stepDt, a
     cell.liquidSubstance = substance;
     cell.liquidDepth = clamp(cell.liquidDepth + amt * 0.72, 0, 0.38);
   } else if (pInfo.kind === 'rain') {
-    // Дождь создаёт лужи своего цвета и подтапливает/смывает тонкий пепел
-    if (cell.solidType === 'ash' && cell.snowDepth > 0) {
-      cell.snowDepth = Math.max(0, cell.snowDepth - amt * 1.4);
+    // Если в этой ячейке действует источник холода (<= -2°C) — дождь замерзает в снег/град прямо здесь!
+    const globalC = S.weatherRuntime?.globalTempC ?? 15;
+    const cellTempC = getActiveThermalSources().length > 0
+      ? sampleThermalSourcesAt(cell.wx, cell.baseY + 0.3, cell.wz, globalC)
+      : globalC;
+
+    if (cellTempC <= -2) {
+      cell.solidType = 'snow';
+      cell.snowSubstance = substance;
+      cell.snowDepth = clamp(cell.snowDepth + amt * 1.15, 0, 0.65);
+      cell.liquidSubstance = substance;
+      cell.liquidDepth = clamp(cell.liquidDepth + amt * 0.35, 0, 0.3);
+      cell.frozenRatio = clamp(cell.frozenRatio + 0.14, 0, 1);
+    } else {
+      if (cell.solidType === 'ash' && cell.snowDepth > 0) {
+        cell.snowDepth = Math.max(0, cell.snowDepth - amt * 1.4);
+      }
+      cell.liquidSubstance = substance;
+      cell.liquidDepth = clamp(cell.liquidDepth + amt * 0.9, 0, 0.42);
     }
-    cell.liquidSubstance = substance;
-    cell.liquidDepth = clamp(cell.liquidDepth + amt * 0.9, 0, 0.42);
   }
 }
 
@@ -281,6 +319,8 @@ function simulateSurfaceCells(stepDt, effTemp, substance, phase, anchorPos) {
   const thawIceRate = thawIceRates[effTemp] ?? 0.25;
   const soakRate = 0.0042;
   const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  const hasThermalSources = getActiveThermalSources().length > 0;
+  const globalTempC = S.weatherRuntime?.globalTempC ?? 15;
 
   const toDelete = [];
 
@@ -312,18 +352,29 @@ function simulateSurfaceCells(stepDt, effTemp, substance, phase, anchorPos) {
       }
     }
 
-    // 1. Таяние снега в воду / рассеивание пепла и обсидиановой крошки
+    const localCellC = hasThermalSources
+      ? sampleThermalSourcesAt(cell.wx, cell.baseY + 0.25, cell.wz, globalTempC)
+      : globalTempC;
+    const heatBoost = localCellC > 18 ? clamp((localCellC - 18) / 28, 0, 4.5) : 0;
+    const localMeltRate = localCellC <= -2 ? 0 : (meltRate + heatBoost * 0.16);
+    const localEvapRate = evapRate + heatBoost * 0.095;
+    const localThawRate = thawIceRate + heatBoost * 0.55;
+
+    // 1. Таяние снега в воду (в том числе от локальных костров/источников тепла)
     if (cell.snowDepth > 0) {
       if (cell.solidType === 'snow') {
-        if (meltRate > 0) {
-          const melted = Math.min(cell.snowDepth, meltRate * (0.7 + cell.noise * 0.6) * stepDt);
+        if (localMeltRate > 0) {
+          const melted = Math.min(cell.snowDepth, localMeltRate * (0.7 + cell.noise * 0.6) * stepDt);
           cell.snowDepth -= melted;
           if (cell.liquidSubstance === 'lava' && cell.liquidDepth > 0.01) {
             cell.liquidDepth = Math.max(0, cell.liquidDepth - melted * 0.8);
             cell.crustDepth = clamp(cell.crustDepth + melted * 0.5, 0, 0.24);
           } else {
             cell.liquidSubstance = cell.snowSubstance || 'water';
-            cell.liquidDepth = clamp(cell.liquidDepth + melted * 0.78, 0, 0.45);
+            cell.liquidDepth = clamp(cell.liquidDepth + melted * (localCellC > 45 ? 0.25 : 0.78), 0, 0.45);
+          }
+          if (localCellC > 55 && melted > 0.01 && Math.random() < 0.25) {
+            triggerGroundSteamReaction(cell.wx, cell.baseY, cell.wz, anchorPos);
           }
         }
       } else {
@@ -338,12 +389,13 @@ function simulateSurfaceCells(stepDt, effTemp, substance, phase, anchorPos) {
       cell.crustDepth = Math.max(0, cell.crustDepth - 0.009 * stepDt);
     }
 
-    // 3. Обледенение луж при freezing и их оттаивание при потеплении
+    // 3. Обледенение луж при freezing или рядом с источником холода (<= -4°C) и оттаивание у тепла
     if (cell.liquidDepth > 0.012 && cell.liquidSubstance !== 'lava') {
-      if (effTemp === 'freezing') {
-        cell.frozenRatio = clamp(cell.frozenRatio + 0.16 * stepDt, 0, 1);
+      if (effTemp === 'freezing' || localCellC <= -4) {
+        const freezeSpd = localCellC <= -18 ? 0.34 : 0.18;
+        cell.frozenRatio = clamp(cell.frozenRatio + freezeSpd * stepDt, 0, 1);
       } else if (cell.frozenRatio > 0) {
-        cell.frozenRatio = Math.max(0, cell.frozenRatio - thawIceRate * stepDt);
+        cell.frozenRatio = Math.max(0, cell.frozenRatio - localThawRate * stepDt);
       }
     } else if (cell.liquidSubstance === 'lava') {
       cell.frozenRatio = 0;
@@ -434,8 +486,11 @@ function simulateSurfaceCells(stepDt, effTemp, substance, phase, anchorPos) {
           cell.crustDepth = clamp(cell.crustDepth + cooled * 0.55, 0, 0.24);
         }
       } else if (cell.frozenRatio < 0.8) {
-        const activeEvap = (soakRate + evapRate) * (1 - cell.frozenRatio * 0.85) * stepDt;
+        const activeEvap = (soakRate + localEvapRate) * (1 - cell.frozenRatio * 0.85) * stepDt;
         cell.liquidDepth = Math.max(0, cell.liquidDepth - activeEvap);
+        if (localCellC > 60 && activeEvap > 0.006 && Math.random() < 0.16) {
+          triggerGroundSteamReaction(cell.wx, cell.baseY, cell.wz, anchorPos);
+        }
         if (cell.liquidDepth <= 0.002) {
           cell.liquidDepth = 0;
           cell.frozenRatio = 0;
@@ -537,6 +592,7 @@ function updateLiquidBlocksBoilingAndReflection(dt, effTemp, anchorPos) {
 
   getEffectiveSkyColors(_surfSkyColTmp, _surfSkyHorizTmp);
   setSurfaceWeatherSkyColors(_surfSkyColTmp, _surfSkyHorizTmp);
+  setWaterAndOceanSkyColors(_surfSkyColTmp, _surfSkyHorizTmp);
 
   const isPlay = S.state === 'play';
   const tNow = S.time || 0;
@@ -556,7 +612,13 @@ function updateLiquidBlocksBoilingAndReflection(dt, effTemp, anchorPos) {
 
     const isLava = b.liquidTemp === 'hot' || b.effectSource === 'burn';
     const isAcid = !isLava && (b.effectSource === 'poison' || (b.statusEffects?.poison?.stacks || 0) > 0);
-    const isWater = !isLava && !isAcid;
+    const isBlood = !isLava && !isAcid && (/кров|blood/i.test(b.label || '') || (
+      String(b.colorHex || '').startsWith('#') &&
+      parseInt(b.colorHex.slice(1, 3), 16) >= 90 &&
+      parseInt(b.colorHex.slice(3, 5), 16) <= 95 &&
+      parseInt(b.colorHex.slice(5, 7), 16) <= 95
+    ));
+    const isWater = !isLava && !isAcid && !isBlood;
 
     // --- А. Выкипание воды при температуре мира «Ад» (уменьшение высоты + постепенное покраснение) ---
     if (isWater) {
@@ -618,7 +680,7 @@ function updateLiquidBlocksBoilingAndReflection(dt, effTemp, anchorPos) {
     // --- Б. Попиксельное Френель-отражение неба + постепенное покраснение кипящей воды ---
     if (b.m.material) {
       const mats = Array.isArray(b.m.material) ? b.m.material : [b.m.material];
-      const reflUniforms = patchLiquidBlockReflectionMaterial(b.m.material);
+      const reflUniforms = patchStylizedWaterMaterial(b);
 
       if (reflUniforms) {
         reflUniforms.uLiqSkyStrength.value = isLava
@@ -954,7 +1016,33 @@ function applySurfaceCellEffectsToLiving(stepDt) {
       applyWetness(ent, 14 * stepDt, sample.liquidSubstance, { rinse: sample.liquidSubstance === 'water' });
       if (sample.liquidSubstance === 'acid' && Math.random() < 0.25 * stepDt) {
         applyStatusEffect(ent, 'poison', 1, { maxStacks: 5 });
+      } else if (sample.liquidSubstance === 'blood') {
+        const gC = S.weatherRuntime?.globalTempC ?? 15;
+        const cC = getActiveThermalSources().length > 0
+          ? sampleThermalSourcesAt(ent.x, ent.y + 0.3, ent.z, gC)
+          : gC;
+        if (cC >= 30) {
+          ent._bloodSteamNausea = (ent._bloodSteamNausea || 0) + stepDt;
+          if (ent._bloodSteamNausea >= 1.55) {
+            ent._bloodSteamNausea = 0;
+            applyStatusEffect(ent, 'nausea', 1);
+            emitParticleBurst(ent.x, ent.y + 0.25, ent.z, 2, {
+              preset: 'smoke',
+              color: '#b91c1c',
+              sizeStart: 0.38,
+              sizeEnd: 1.05,
+              speed: 1.3,
+              spread: 0.65,
+              gravity: 1.8,
+              lifetime: 0.85
+            });
+          }
+        }
       }
+    }
+
+    if (sample.solidType === 'ash' && sample.snowDepth >= 0.04) {
+      applyCough(ent, 3.2, 0.7);
     }
   };
 
@@ -990,6 +1078,7 @@ export function sampleSurfaceWeatherAt(x, y, z) {
 export function clearSurfaceWeatherLayer() {
   _cells.clear();
   clearSurfaceWeatherVisuals();
+  clearWaterAndOceanRuntime();
 }
 
 export function resetSurfaceWeatherLayer(restoreLiquids = true) {
@@ -1055,10 +1144,14 @@ export function updateSurfaceWeatherLayer(dt) {
   // Плавное покадровое бурление, выкипание воды в «Ад» и отражение неба на жидких блоках
   updateLiquidBlocksBoilingAndReflection(dt, effTempNow, frameAnchor);
 
-  // Мгновенная перестройка 3D-сугроба в кадре, когда персонаж промял его шагом
+  // Перестройка 3D-сугроба от шагов с троттлингом 0.12с, чтобы быстрый бег не вызывал пики кадра
   if (_surfVisualDirty) {
-    _surfVisualDirty = false;
-    rebuildSurfacePrecipitationMeshes(_cells, CELL_SIZE);
+    const nowSec = S.time || 0;
+    if (nowSec - _lastFootVisualRebuildAt >= 0.12) {
+      _lastFootVisualRebuildAt = nowSec;
+      _surfVisualDirty = false;
+      rebuildSurfacePrecipitationMeshes(_cells, CELL_SIZE);
+    }
   }
 
   _simAccum += dt;
@@ -1127,8 +1220,12 @@ export function updateSurfaceWeatherLayer(dt) {
   // 4. Гидрология: рост жидких блоков вверх
   updateLiquidBlocksHydrology(stepDt, substance, phase, intensity, effTemp);
 
-  // 5. Постепенное покрытие поверхности блоков + объединённые меши луж/сугробов + обновление следов
-  updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, effTemp, anchorPos);
-  rebuildSurfacePrecipitationMeshes(_cells, CELL_SIZE);
-  updateSnowFootprints(stepDt, substance, phase, intensity, effTemp, _cells);
+  // 5. Разводим пересборку покрытий и луж/сугробов по разным тикам, чтобы исключить пики кадра
+  _simParity = (_simParity + 1) & 1;
+  if (_simParity === 0) {
+    updateBlockSurfaceCoatings(stepDt * 2, substance, phase, intensity, effTemp, anchorPos);
+  } else {
+    rebuildSurfacePrecipitationMeshes(_cells, CELL_SIZE);
+    updateSnowFootprints(stepDt * 2, substance, phase, intensity, effTemp, _cells);
+  }
 }

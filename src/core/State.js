@@ -94,12 +94,33 @@ export const S = {
       accumulateSurface: true,
       growLiquids: true
     },
+    oceanSettings: {
+      enabled: false,
+      levelY: -1.5,
+      preset: 'gentle',
+      amplitude: 0.42,
+      waveSpeed: 1.30,
+      waveScale: 0.11,
+      color: '#28a8ff',
+      deepColor: '#0c52d6',
+      opacity: 0.82,
+      liquidTemp: 'neutral',
+      buoyancy: 85,
+      drag: 3.6
+    },
+    bevelSettings: {
+      enabled: true,
+      radius: 0.08,
+      charScale: 0.42
+    },
     gravity: 22,
     respawnMode: 'timer', // 'instant' | 'timer' | 'spectator'
     respawnDelay: 3.5,    // Секунд до респавна в режиме 'timer'
     dropItemsOnDeath: 'both', // 'both' | 'npc_only' | 'player_only' | 'none'
     allowSprint: true,          // Глобальное правило: разрешён ли бег (Shift) игрокам и NPC
     staminaDrainOnSprint: true, // Глобальное правило: тратится ли стамина при беге
+    godModeAllowedLocal: false, // Разрешён ли Режим Бога [F9] локальному игроку (сингл / хост)
+    godModeAllowedPeers: {},    // Словарь { [peerId]: true } разрешений Режима Бога в мультиплеере
     sprintSpeedMultiplier: 1.48,
     staminaDrainRate: 18,
     staminaRegenRate: 15,
@@ -200,6 +221,7 @@ export const S = {
   rmbDown: false,
   mmbDown: false,
   undoStack: [],
+  foliageBrush: null,
 
   // Состояние ввода и физики
   keys: {},
@@ -209,12 +231,22 @@ export const S = {
   joy: { id: null, ox: 0, oy: 0, vx: 0, vy: 0 },
   look: { id: null, lx: 0, ly: 0 },
   contactDamageCooldown: 0,
+  debugProfiler: {
+    enabled: false,
+    compact: false,
+    paused: false,
+    activeTab: 'overview'
+  },
   weatherRuntime: {
     substance: 'none',
     phase: 'none',
     phaseLabel: '☀️ Ясно',
     tempOffset: 0,
     effectiveTemp: 'normal',
+    globalTempC: 15,
+    localTempC: 15,
+    playerShelter: 'open', // 'open' | 'roofed' | 'enclosed'
+    playerEnclosure: 0,
     hasHail: false,
     hasMist: false,
     mistColor: '#ffffff',
@@ -234,4 +266,26 @@ export function showBanner(txt, col = '#ffce3a') {
   b._t = setTimeout(() => {
     b.style.opacity = '0';
   }, 3400);
+}
+
+export function isPlayerGodModeAllowed(ent = S.player) {
+  if (!ent) return false;
+  if (ent.isP) {
+    return Boolean(
+      ent.godModeAllowed ||
+      S.worldSettings?.godModeAllowedLocal ||
+      S.worldSettings?.godModeAllowedPeers?.[S.mpState?.peerId]
+    );
+  }
+  if (ent.isRemotePlayer) {
+    return Boolean(
+      ent.godModeAllowed ||
+      S.worldSettings?.godModeAllowedPeers?.[ent.peerId]
+    );
+  }
+  return false;
+}
+
+export function isPlayerGodModeActive(ent = S.player) {
+  return Boolean(ent && isPlayerGodModeAllowed(ent) && ent.godModeActive);
 }

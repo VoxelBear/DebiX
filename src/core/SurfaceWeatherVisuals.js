@@ -2,6 +2,7 @@
 import { S, clamp } from './State.js';
 import { scene } from './SceneManager.js';
 import { WEATHER_PHASES, isPointExposedToSky } from './WeatherAndClouds.js';
+import { getActiveThermalSources, sampleThermalSourcesAt } from './StatusEffects.js';
 
 const SWV_MAX_PUDDLE_QUADS = 1800;
 const SWV_MAX_SNOW_QUADS = 3000;
@@ -46,6 +47,25 @@ const _swvTmp = new THREE.Vector3();
 
 // Состояние постепенного покрытия секций блоков: "blkId_ix_iz" -> CoatState
 const _swvBlockCoats = new Map();
+
+// Кэш проверки открытого неба (убирает тысячи повторных рейкастов по крышам в один кадр)
+const _swvSkyExpCache = new Map();
+let _swvSkyCacheBlockCount = -1;
+let _swvSkySweepTick = 0;
+
+// Переиспользуемые плоские буферы для Прохода 2 (0 аллокаций и 0 Map-поисков по углам)
+let _swvGridCap = 256;
+let _swvGridWet = new Float32Array(_swvGridCap);
+let _swvGridSnow = new Float32Array(_swvGridCap);
+let _swvGridRef = new Array(_swvGridCap);
+
+function ensureSwvGridCapacity(need) {
+  if (need <= _swvGridCap) return;
+  _swvGridCap = Math.max(need, _swvGridCap * 2);
+  _swvGridWet = new Float32Array(_swvGridCap);
+  _swvGridSnow = new Float32Array(_swvGridCap);
+  _swvGridRef = new Array(_swvGridCap);
+}
 
 /* ---------- 1. ГЕНЕРАЦИЯ ГЛАДКОГО ПОЛЯ СВЯЗНОСТИ (16 ТАЙЛОВ 4×4 ДЛЯ СЛИЯНИЯ ЛУЖ) ---------- */
 
@@ -453,12 +473,21 @@ function flushBatch(batch) {
     batch.mesh.visible = false;
     return;
   }
+  const vCount = batch.quadCount * 4;
   batch.geo.setDrawRange(0, batch.quadCount * 6);
+  if (batch._uploadedOnce) {
+    batch.posAttr.updateRange.offset = 0;   batch.posAttr.updateRange.count = vCount * 3;
+    batch.normAttr.updateRange.offset = 0;  batch.normAttr.updateRange.count = vCount * 3;
+    batch.uvAttr.updateRange.offset = 0;    batch.uvAttr.updateRange.count = vCount * 2;
+    batch.colAttr.updateRange.offset = 0;   batch.colAttr.updateRange.count = vCount * 3;
+    batch.alphaAttr.updateRange.offset = 0; batch.alphaAttr.updateRange.count = vCount;
+  }
   batch.posAttr.needsUpdate = true;
   batch.normAttr.needsUpdate = true;
   batch.uvAttr.needsUpdate = true;
   batch.colAttr.needsUpdate = true;
   batch.alphaAttr.needsUpdate = true;
+  batch._uploadedOnce = true;
   batch.mesh.visible = true;
 }
 
@@ -517,7 +546,7 @@ function ensureVisualBatches() {
     'snow_volume',
     'debix_swv_snowvol_v2'
   );
-  _swvSnowBatch = createMergedQuadBatch(SWV_MAX_SNOW_QUADS, snowMat, 4, true);
+  _swvSnowBatch = createMergedQuadBatch(SWV_MAX_SNOW_QUADS, snowMat, 4, false);
 
   // 4. Постепенное влажное покрытие поверхности блоков (глянец + лёгкие разводы)
   const coatWetMat = patchSwvMaterial(
@@ -855,13 +884,17 @@ function computeSnowCornerLift(cellsMap, gx, gz, dxCorner, dzCorner, baseY) {
 }
 
 export function rebuildSurfacePrecipitationMeshes(cellsMap, cellSize) {
+  const isEmpty = S.itemStudioOpen || !cellsMap || cellsMap.size === 0;
+  if (isEmpty && _swvInited && !_swvPuddleBatch.mesh.visible && !_swvLavaBatch.mesh.visible && !_swvSnowBatch.mesh.visible) {
+    return;
+  }
   ensureVisualBatches();
 
   resetBatch(_swvPuddleBatch);
   resetBatch(_swvLavaBatch);
   resetBatch(_swvSnowBatch);
 
-  if (S.itemStudioOpen || !cellsMap || cellsMap.size === 0) {
+  if (isEmpty) {
     flushBatch(_swvPuddleBatch);
     flushBatch(_swvLavaBatch);
     flushBatch(_swvSnowBatch);
@@ -1033,6 +1066,29 @@ function sampleSmoothCornerCoat(blockId, cornerIx, cornerIz, segX, segZ, field) 
 }
 
 export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, effTemp, anchorPos) {
+  const ws = S.worldSettings?.weatherSettings;
+  const allowAccum = ws?.accumulateSurface !== false;
+  const isWeatherDry = !allowAccum || substance === 'none' || phase === 'none';
+  const thermalSources = getActiveThermalSources();
+  const coldSources = [];
+  for (let i = 0; i < thermalSources.length; i++) {
+    if (thermalSources[i].tempC <= -6) coldSources.push(thermalSources[i]);
+  }
+  const hasColdSource = coldSources.length > 0;
+  const hasThermalSources = thermalSources.length > 0;
+  const globalTempC = S.weatherRuntime?.globalTempC ?? 15;
+
+  // В сухую погоду без покрытий и без источников холода пропускаем обход блоков полностью (0.00 мс)
+  if ((S.itemStudioOpen || S.state === 'menu' || (isWeatherDry && !hasColdSource)) && _swvBlockCoats.size === 0) {
+    if (_swvInited && (_swvCoatWetBatch.mesh.visible || _swvCoatSnowBatch.mesh.visible)) {
+      resetBatch(_swvCoatWetBatch);
+      resetBatch(_swvCoatSnowBatch);
+      flushBatch(_swvCoatWetBatch);
+      flushBatch(_swvCoatSnowBatch);
+    }
+    return;
+  }
+
   ensureVisualBatches();
   resetBatch(_swvCoatWetBatch);
   resetBatch(_swvCoatSnowBatch);
@@ -1043,10 +1099,15 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
     return;
   }
 
-  const ws = S.worldSettings?.weatherSettings;
-  const allowAccum = ws?.accumulateSurface !== false;
   const pInfo = WEATHER_PHASES[phase] || WEATHER_PHASES.none;
   const activeR = 40;
+
+  if (_swvSkyCacheBlockCount !== (S.allBlocks?.length || 0)) {
+    _swvSkyCacheBlockCount = S.allBlocks?.length || 0;
+    _swvSkyExpCache.clear();
+  }
+  _swvSkySweepTick++;
+  let skyChecksBudget = 48; // Жёсткий лимит проверок крыш за 1 тик (убирает спайки 11–21 мс)
   const meltRates = { freezing: 0, cold: 0, cool: 0.018, normal: 0.042, warm: 0.085, hot: 0.16, hell: 0.34 };
   const dryRates = { freezing: 0.004, cold: 0.008, cool: 0.014, normal: 0.025, warm: 0.048, hot: 0.095, hell: 0.22 };
   const meltRate = meltRates[effTemp] ?? 0.04;
@@ -1068,6 +1129,24 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
     const dzB = Math.max(b.z0 - anchorPos.z, 0, anchorPos.z - b.z1);
     if (dxB * dxB + dzB * dzB > activeR * activeR) continue;
 
+    // В сухую погоду пропускаем блоки вне радиуса источников холода, если на них нет остаточного покрытия
+    if (isWeatherDry && !b._swvHasCoat) {
+      let nearCold = false;
+      for (let ci = 0; ci < coldSources.length; ci++) {
+        const cs = coldSources[ci];
+        const r = cs.radius + 0.5;
+        if (
+          b.x1 >= cs.x0 - r && b.x0 <= cs.x1 + r &&
+          b.y1 >= cs.y0 - r && b.y0 <= cs.y1 + r &&
+          b.z1 >= cs.z0 - r && b.z0 <= cs.z1 + r
+        ) {
+          nearCold = true;
+          break;
+        }
+      }
+      if (!nearCold) continue;
+    }
+
     // Мелкая стабильная сетка 2.2м в локальных координатах блока (без растягивания на гигантских плитах)
     const segX = Math.max(1, Math.ceil(b.w / SWV_COAT_STEP));
     const segZ = Math.max(1, Math.ceil(b.d / SWV_COAT_STEP));
@@ -1087,11 +1166,21 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
     }
 
     let maxWetOnBlock = 0;
+    let maxSnowOnBlock = 0;
+    const winW = ixMax - ixMin + 1;
+    const winH = izMax - izMin + 1;
+    const winCells = winW * winH;
+    ensureSwvGridCapacity(winCells);
+    _swvGridWet.fill(0, 0, winCells);
+    _swvGridSnow.fill(0, 0, winCells);
+    for (let gi = 0; gi < winCells; gi++) _swvGridRef[gi] = null;
+    const isMovingBlk = Boolean(b.isDynamicPhysics || b.components?.motion?.enabled);
 
     // Проход 1: обновление состояния wet/snow каждой секции
     for (let iz = izMin; iz <= izMax; iz++) {
       const lz0 = -b.hz + iz * stepLZ;
       const lcz = lz0 + stepLZ * 0.5;
+      const rowOff = (iz - izMin) * winW;
       for (let ix = ixMin; ix <= ixMax; ix++) {
         const lx0 = -b.hx + ix * stepLX;
         const lcx = lx0 + stepLX * 0.5;
@@ -1108,14 +1197,38 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
 
         const key = `${b.id}_${ix}_${iz}`;
         let st = _swvBlockCoats.get(key);
-        const exposed = allowAccum && substance !== 'none' && phase !== 'none'
-          ? isPointExposedToSky(_swvTmp.x, _swvTmp.y + 0.12, _swvTmp.z)
-          : false;
+        let exposed = false;
+        if (!isWeatherDry) {
+          const cachedExp = !isMovingBlk ? _swvSkyExpCache.get(key) : undefined;
+          const needReprobe = cachedExp === undefined || (((ix + iz + _swvSkySweepTick) & 31) === 0);
+          if (needReprobe && skyChecksBudget > 0) {
+            skyChecksBudget--;
+            exposed = isPointExposedToSky(_swvTmp.x, _swvTmp.y + 0.12, _swvTmp.z);
+            if (!isMovingBlk) _swvSkyExpCache.set(key, exposed);
+          } else {
+            exposed = cachedExp !== undefined ? cachedExp : true;
+          }
+        }
 
-        if (!st && !exposed) continue;
+        const secTempC = hasThermalSources
+          ? sampleThermalSourcesAt(_swvTmp.x, _swvTmp.y + 0.12, _swvTmp.z, globalTempC, { excludeRef: b })
+          : globalTempC;
+        const frostDrive = secTempC <= -6 ? clamp((-6 - secTempC) / 34, 0.15, 1.0) : 0;
+        const heatDrive = secTempC >= 22 ? clamp((secTempC - 22) / 35, 0, 4.0) : 0;
+
+        if (!st && !exposed && frostDrive <= 0) continue;
         if (!st) {
           st = { wet: 0, wetType: 'water', snow: 0, snowType: 'snow', frost: 0 };
           _swvBlockCoats.set(key, st);
+        }
+
+        // Источник холода покрывает поверхность вокруг себя инеем даже без осадков
+        if (frostDrive > 0 && st.snowType !== 'ash' && st.snowType !== 'obsidian') {
+          if (st.snow < 0.05) st.snowType = 'frost';
+          st.snow = clamp(st.snow + 0.09 * frostDrive * stepDt, 0, clamp(0.45 + frostDrive * 0.45, 0.45, 0.92));
+          if (st.wet > 0 && st.wetType !== 'lava') {
+            st.frost = clamp(st.frost + 0.25 * frostDrive * stepDt, 0, 1.0);
+          }
         }
 
         if (exposed) {
@@ -1140,9 +1253,15 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
             st.wetType = substance;
             st.wet = clamp(st.wet + 0.048 * rate, 0, 0.95);
           } else if (pInfo.kind === 'rain') {
-            if (st.snow > 0) st.snow = Math.max(0, st.snow - 0.06 * rate);
-            st.wetType = substance;
-            st.wet = clamp(st.wet + 0.064 * rate, 0, 1.0);
+            if (secTempC <= -2) {
+              // Дождь в зоне источника холода замерзает в иней/снег
+              st.snowType = substance === 'blood' ? 'blood_snow' : (substance === 'acid' ? 'acid_snow' : 'frost');
+              st.snow = clamp(st.snow + 0.055 * rate, 0, 0.95);
+            } else {
+              if (st.snow > 0) st.snow = Math.max(0, st.snow - 0.06 * rate);
+              st.wetType = substance;
+              st.wet = clamp(st.wet + 0.064 * rate, 0, 1.0);
+            }
           } else if (pInfo.kind === 'mist') {
             st.wetType = substance;
             st.wet = clamp(st.wet + 0.025 * rate, 0, 0.5);
@@ -1150,23 +1269,26 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
         }
 
         if (st.snow > 0) {
+          const effMelt = frostDrive > 0 ? 0 : (meltRate + heatDrive * 0.18);
           if (st.snowType === 'ash' || st.snowType === 'obsidian') {
             if (!exposed || phase !== 'ash') st.snow = Math.max(0, st.snow - 0.012 * stepDt);
-          } else if (meltRate > 0) {
-            const m = Math.min(st.snow, meltRate * stepDt);
+          } else if (effMelt > 0) {
+            const m = Math.min(st.snow, effMelt * stepDt);
             st.snow -= m;
-            st.wetType = st.snowType === 'blood_snow' ? 'blood' : (st.snowType === 'acid_snow' ? 'acid' : 'water');
-            st.wet = clamp(st.wet + m * 0.75, 0, 1.0);
+            if (heatDrive < 1.2) {
+              st.wetType = st.snowType === 'blood_snow' ? 'blood' : (st.snowType === 'acid_snow' ? 'acid' : 'water');
+              st.wet = clamp(st.wet + m * 0.75, 0, 1.0);
+            }
           }
         }
 
         if (st.wet > 0) {
-          if (effTemp === 'freezing' && st.wetType !== 'lava') {
+          if ((effTemp === 'freezing' || frostDrive > 0.25) && st.wetType !== 'lava') {
             st.frost = clamp(st.frost + 0.09 * stepDt, 0, 1.0);
           } else {
-            st.frost = Math.max(0, st.frost - 0.14 * stepDt);
-            if (!exposed || pInfo.kind === 'evaporate') {
-              st.wet = Math.max(0, st.wet - dryRate * stepDt);
+            st.frost = Math.max(0, st.frost - (0.14 + heatDrive * 0.3) * stepDt);
+            if (!exposed || pInfo.kind === 'evaporate' || heatDrive > 0.25) {
+              st.wet = Math.max(0, st.wet - (dryRate + heatDrive * 0.14) * stepDt);
             }
           }
         }
@@ -1175,40 +1297,68 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
           _swvBlockCoats.delete(key);
         } else {
           activeKeys.add(key);
+          const gIdx = rowOff + (ix - ixMin);
+          _swvGridWet[gIdx] = st.wet;
+          _swvGridSnow[gIdx] = st.snow;
+          _swvGridRef[gIdx] = st;
           if (st.wet > maxWetOnBlock) maxWetOnBlock = st.wet;
+          if (st.snow > maxSnowOnBlock) maxSnowOnBlock = st.snow;
         }
       }
     }
 
-    // Проход 2: генерация квадов с ПЛАВНОЙ вершиннной интерполяцией между открытыми и перекрытыми зонами!
+    b._swvHasCoat = maxWetOnBlock > 0.008 || maxSnowOnBlock > 0.008;
+    if (!b._swvHasCoat) {
+      applyBlockWetRoughness(b, 0);
+      continue;
+    }
+
+    const sampleGridCorner = (arr, cIx, cIz) => {
+      let sum = 0;
+      let cnt = 0;
+      for (let dx = -1; dx <= 0; dx++) {
+        const cx = cIx + dx;
+        if (cx < ixMin || cx > ixMax) continue;
+        for (let dz = -1; dz <= 0; dz++) {
+          const cz = cIz + dz;
+          if (cz < izMin || cz > izMax) continue;
+          sum += arr[(cz - izMin) * winW + (cx - ixMin)];
+          cnt++;
+        }
+      }
+      return cnt > 0 ? (sum / cnt) : 0;
+    };
+
+    // Проход 2: генерация квадов с ПЛАВНОЙ вершиннной интерполяцией из плоского Float32Array (0 Map-поисков)
     for (let iz = izMin; iz <= izMax; iz++) {
       const lz0 = -b.hz + iz * stepLZ;
       const lz1 = lz0 + stepLZ;
+      const rowOff = (iz - izMin) * winW;
       for (let ix = ixMin; ix <= ixMax; ix++) {
         const lx0 = -b.hx + ix * stepLX;
         const lx1 = lx0 + stepLX;
 
-        const w0 = sampleSmoothCornerCoat(b.id, ix, iz, segX, segZ, 'wet');
-        const w1 = sampleSmoothCornerCoat(b.id, ix + 1, iz, segX, segZ, 'wet');
-        const w2 = sampleSmoothCornerCoat(b.id, ix + 1, iz + 1, segX, segZ, 'wet');
-        const w3 = sampleSmoothCornerCoat(b.id, ix, iz + 1, segX, segZ, 'wet');
+        const w0 = sampleGridCorner(_swvGridWet, ix, iz);
+        const w1 = sampleGridCorner(_swvGridWet, ix + 1, iz);
+        const w2 = sampleGridCorner(_swvGridWet, ix + 1, iz + 1);
+        const w3 = sampleGridCorner(_swvGridWet, ix, iz + 1);
 
-        const s0 = sampleSmoothCornerCoat(b.id, ix, iz, segX, segZ, 'snow');
-        const s1 = sampleSmoothCornerCoat(b.id, ix + 1, iz, segX, segZ, 'snow');
-        const s2 = sampleSmoothCornerCoat(b.id, ix + 1, iz + 1, segX, segZ, 'snow');
-        const s3 = sampleSmoothCornerCoat(b.id, ix, iz + 1, segX, segZ, 'snow');
+        const s0 = sampleGridCorner(_swvGridSnow, ix, iz);
+        const s1 = sampleGridCorner(_swvGridSnow, ix + 1, iz);
+        const s2 = sampleGridCorner(_swvGridSnow, ix + 1, iz + 1);
+        const s3 = sampleGridCorner(_swvGridSnow, ix, iz + 1);
 
         const maxW = Math.max(w0, w1, w2, w3);
         const maxS = Math.max(s0, s1, s2, s3);
         if (maxW <= 0.015 && maxS <= 0.015) continue;
 
-        // Определяем тип вещества по самой ячейке или ближайшему мокрому соседу (для мягкого шлейфа под крышей)
+        const lxIdx = ix - ixMin;
         const refSt =
-          _swvBlockCoats.get(`${b.id}_${ix}_${iz}`) ||
-          _swvBlockCoats.get(`${b.id}_${ix - 1}_${iz}`) ||
-          _swvBlockCoats.get(`${b.id}_${ix + 1}_${iz}`) ||
-          _swvBlockCoats.get(`${b.id}_${ix}_${iz - 1}`) ||
-          _swvBlockCoats.get(`${b.id}_${ix}_${iz + 1}`);
+          _swvGridRef[rowOff + lxIdx] ||
+          (lxIdx > 0 ? _swvGridRef[rowOff + lxIdx - 1] : null) ||
+          (lxIdx + 1 < winW ? _swvGridRef[rowOff + lxIdx + 1] : null) ||
+          (iz > izMin ? _swvGridRef[rowOff - winW + lxIdx] : null) ||
+          (iz < izMax ? _swvGridRef[rowOff + winW + lxIdx] : null);
 
         const liftY = 0.008;
         if (!b.isRotated) {
@@ -1269,7 +1419,8 @@ export function updateBlockSurfaceCoatings(stepDt, substance, phase, intensity, 
         if (maxS > 0.015) {
           _swvV0.y += 0.005; _swvV1.y += 0.005; _swvV2.y += 0.005; _swvV3.y += 0.005;
           const stType = refSt?.snowType || 'snow';
-          const sCol = stType === 'blood_snow' ? '#f5b5b5'
+          const sCol = stType === 'frost' ? '#cfefff'
+            : stType === 'blood_snow' ? '#f5b5b5'
             : stType === 'acid_snow' ? '#a7f3c2'
             : stType === 'ash' ? '#676c78'
             : stType === 'obsidian' ? '#2b265e'
@@ -1447,6 +1598,7 @@ export function updateSnowFootprints(stepDt, substance, phase, intensity, effTem
 
 export function clearSurfaceWeatherVisuals() {
   _swvBlockCoats.clear();
+  _swvSkyExpCache.clear();
   _swvFootprints.length = 0;
   restoreAllBlockRoughness();
   if (!_swvInited) return;
@@ -1457,4 +1609,16 @@ export function clearSurfaceWeatherVisuals() {
       batch.mesh.visible = false;
     }
   }
+}
+
+export function prewarmSurfaceWeatherVisuals() {
+  ensureVisualBatches();
+  return [
+    _swvPuddleBatch?.mesh,
+    _swvLavaBatch?.mesh,
+    _swvSnowBatch?.mesh,
+    _swvCoatWetBatch?.mesh,
+    _swvCoatSnowBatch?.mesh,
+    _swvFootprintBatch?.mesh
+  ].filter(Boolean);
 }

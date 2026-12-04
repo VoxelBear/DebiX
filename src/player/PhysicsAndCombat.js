@@ -1,5 +1,5 @@
 ﻿// src/player/PhysicsAndCombat.js
-import { S, $, clamp, rnd, pick, showBanner } from '../core/State.js';
+import { S, $, clamp, rnd, pick, showBanner, isPlayerGodModeAllowed, isPlayerGodModeActive } from '../core/State.js';
 import {
   updateMultiplayerRuntime,
   broadcastMultiplayerPacket,
@@ -49,8 +49,13 @@ import {
   computeSmartNpcSubgoalAStar,
   computeSmartTacticalCombatPlan,
   updateEntityStaminaAndSprint,
-  decideNpcSprintIntent
+  decideNpcSprintIntent,
+  findNearestDryShoreForNpc
 } from './NpcTacticalAI.js';
+import {
+  sampleGlobalOceanHeight,
+  getGlobalOceanVirtualBlock
+} from '../core/WaterAndOcean.js';
 import {
   updateAllScriptsRuntime,
   runBlockScriptHook,
@@ -64,12 +69,19 @@ import {
   transferEffectsOnContact,
   interactTargetWithLiquid,
   clearTargetStatusEffects,
+  applyStatusEffect,
+  getEffectStacks,
   isEntityFrozen,
   isItemFrozen,
   isBlockSlippery,
   getWetWeightMultiplier,
-  getWetStaminaDrainMultiplier,
-  isEntitySoaked
+  getStatusMoveSpeedMultiplier,
+  getStatusJumpMultiplier,
+  getStatusStaminaDrainMultiplier,
+  getStatusDamageDealtMultiplier,
+  getStatusIncomingDamageMultiplier,
+  notifyFrozenTargetHit,
+  spawnFrozenShatter
 } from '../core/StatusEffects.js';
 import {
   registerSurfaceWeatherHooks,
@@ -84,6 +96,7 @@ import {
   nextSpeakerTrack,
   prevSpeakerTrack
 } from '../core/MediaSystem.js';
+import { debugBegin, debugEnd } from '../core/DebugProfiler.js';
 
 const _vLocal = new THREE.Vector3();
 const _vNormal = new THREE.Vector3();
@@ -476,6 +489,8 @@ export function completePlayerRespawn(isFullRestart = false) {
   player.vzKnock = 0;
   player.vy = 0;
   player.inLiquid = false;
+  player.currentLiquidBlock = null;
+  player.oxygen = 100;
   player.attackAnimT = 0;
   player.ragdoll = null;
   clearTargetStatusEffects(player);
@@ -968,7 +983,8 @@ window.__debixScriptDealDamage = (target, amount) => {
 registerStatusEffectsHooks({
   dealDamage: (target, amount, attacker, kb, opts) => dealDamage(target, amount, attacker, kb, opts),
   updateBlockOBB: box => updateBlockOBB(box),
-  triggerStagger: (target, dirX, dirZ, strength) => triggerEntityStagger(target, dirX, dirZ, strength, 4.2)
+  triggerStagger: (target, dirX, dirZ, strength) => triggerEntityStagger(target, dirX, dirZ, strength, 4.2),
+  sampleSurfaceWeatherAt: (x, y, z) => sampleSurfaceWeatherAt(x, y, z)
 });
 registerSurfaceWeatherHooks({
   updateBlockOBB: box => updateBlockOBB(box)
@@ -1855,26 +1871,37 @@ export function sampleBlockTopSurfaceYAtPoint(box, wx, wz) {
   return topCenterY - (nx * dx + nz * dz) / ny;
 }
 
-function areBlocksLinkedByConstraint(bA, bB) {
+const _physConstraintPairSet = new Set();
+const _physByIdMap = new Map();
+const _physSolidList = [];
+const _physLiquidList = [];
+const _vRopePA = new THREE.Vector3();
+const _vRopePB = new THREE.Vector3();
+const _vRopeMid = new THREE.Vector3();
+
+function rebuildConstraintPairSet() {
+  _physConstraintPairSet.clear();
   const list = S.physicsConstraints;
-  if (!Array.isArray(list) || list.length === 0) return false;
+  if (!Array.isArray(list) || list.length === 0) return;
   for (let i = 0; i < list.length; i++) {
     const c = list[i];
     if (!c) continue;
-    if (
-      (c.blockAId === bA.id && c.blockBId === bB.id) ||
-      (c.blockAId === bB.id && c.blockBId === bA.id)
-    ) {
-      return true;
-    }
+    _physConstraintPairSet.add(`${c.blockAId}|${c.blockBId}`);
+    _physConstraintPairSet.add(`${c.blockBId}|${c.blockAId}`);
   }
-  return false;
 }
 
-function transformWeldedCluster(cluster, dx, dy, dz, rotQuat, pivotPt) {
+function areBlocksLinkedByConstraint(bA, bB) {
+  if (_physConstraintPairSet.size === 0) return false;
+  return _physConstraintPairSet.has(`${bA.id}|${bB.id}`);
+}
+
+function transformWeldedCluster(cluster, dx, dy, dz, rotQuat, pivotPt, deferExtras = false) {
   if (!cluster || cluster.isStaticAnchored) return;
   const members = cluster.members;
   const hasRot = rotQuat && (Math.abs(rotQuat.x) > 0.00001 || Math.abs(rotQuat.y) > 0.00001 || Math.abs(rotQuat.z) > 0.00001);
+
+  if (!hasRot && dx === 0 && dy === 0 && dz === 0) return;
 
   for (let i = 0; i < members.length; i++) {
     const mb = members[i];
@@ -1885,18 +1912,35 @@ function transformWeldedCluster(cluster, dx, dy, dz, rotQuat, pivotPt) {
       mb.m.position.copy(pivotPt).add(_vTmp1);
       mb.m.quaternion.premultiply(rotQuat).normalize();
       mb.m.rotation.setFromQuaternion(mb.m.quaternion);
+      mb.m.position.x += dx;
+      mb.m.position.y += dy;
+      mb.m.position.z += dz;
+      mb.m.updateMatrixWorld();
+      updateBlockOBB(mb);
+    } else {
+      mb.m.position.x += dx;
+      mb.m.position.y += dy;
+      mb.m.position.z += dz;
+      const e = mb.m.matrixWorld.elements;
+      e[12] += dx;
+      e[13] += dy;
+      e[14] += dz;
+      if (mb.x0 > -900000) {
+        mb.x0 += dx; mb.x1 += dx;
+        mb.y0 += dy; mb.y1 += dy;
+        mb.z0 += dz; mb.z1 += dz;
+      }
     }
-    mb.m.position.x += dx;
-    mb.m.position.y += dy;
-    mb.m.position.z += dz;
 
-    mb.m.updateMatrixWorld();
-    updateBlockOBB(mb);
-    if (mb.cpVisualGroup) {
-      mb.cpVisualGroup.position.copy(mb.m.position);
-      mb.cpVisualGroup.rotation.copy(mb.m.rotation);
+    if (deferExtras) {
+      mb._physVisualDirty = true;
+    } else {
+      if (mb.cpVisualGroup) {
+        mb.cpVisualGroup.position.copy(mb.m.position);
+        mb.cpVisualGroup.rotation.copy(mb.m.rotation);
+      }
+      if (mb.haloSprite) mb.haloSprite.position.copy(mb.m.position);
     }
-    if (mb.haloSprite) mb.haloSprite.position.copy(mb.m.position);
   }
 
   cluster.com.x += dx;
@@ -1904,76 +1948,134 @@ function transformWeldedCluster(cluster, dx, dy, dz, rotQuat, pivotPt) {
   cluster.com.z += dz;
 }
 
+const MAX_ROPE_INSTANCES = 1024; // До 128 верёвок по 8 сегментов в 1 Draw Call
 const _ropeUnitCylGeo = new THREE.CylinderGeometry(1, 1, 1, 8);
 _ropeUnitCylGeo.rotateX(Math.PI / 2);
+const _ropeInstMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+const _ropeDummy = new THREE.Object3D();
+const _ropeColorTmp = new THREE.Color();
 const _vSegStart = new THREE.Vector3();
 const _vSegEnd = new THREE.Vector3();
+let _ropeInstMesh = null;
+const _weldLinePool = [];
+const _weldLineMat = new THREE.LineBasicMaterial({ color: 0x00e676, depthTest: false });
+const _renderByIdMap = new Map();
+
+function evalQuadBezier(p0, p1, p2, t, out) {
+  const mt = 1 - t;
+  const a = mt * mt;
+  const b = 2 * mt * t;
+  const c = t * t;
+  out.set(
+    a * p0.x + b * p1.x + c * p2.x,
+    a * p0.y + b * p1.y + c * p2.y,
+    a * p0.z + b * p1.z + c * p2.z
+  );
+}
 
 export function renderPhysicsConstraintsVisuals() {
-  if (!_ropeVisualGroup) {
+  if (!_ropeVisualGroup || _ropeVisualGroup.parent !== scene) {
     _ropeVisualGroup = new THREE.Group();
     _ropeVisualGroup.name = 'PhysicsConstraintsVisuals';
     scene.add(_ropeVisualGroup);
-  }
-  while (_ropeVisualGroup.children.length > 0) {
-    const ch = _ropeVisualGroup.children.pop();
-    if (ch.geometry && ch.geometry !== _ropeUnitCylGeo) ch.geometry.dispose();
-    if (ch.material) ch.material.dispose();
+    _ropeInstMesh = null;
+    _weldLinePool.length = 0;
   }
 
   const list = S.physicsConstraints || [];
-  if (list.length === 0 && !S.gmodTool?.firstHit) return;
+  let usedSegs = 0;
+  let usedWelds = 0;
 
-  const byId = new Map();
-  for (let i = 0; i < S.allBlocks.length; i++) {
-    byId.set(S.allBlocks[i].id, S.allBlocks[i]);
+  if (list.length > 0) {
+    if (!_ropeInstMesh) {
+      _ropeInstMesh = new THREE.InstancedMesh(_ropeUnitCylGeo, _ropeInstMat, MAX_ROPE_INSTANCES);
+      _ropeInstMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      // Инициализируем instanceColor до первого рендера, чтобы Three.js r128 скомпилировал шейдер с цветами
+      _ropeInstMesh.setColorAt(0, _ropeColorTmp.set('#ffce3a'));
+      _ropeInstMesh.count = 0;
+      _ropeInstMesh.frustumCulled = false;
+      _ropeInstMesh.userData.noCollider = true;
+      _ropeVisualGroup.add(_ropeInstMesh);
+    }
+
+    _renderByIdMap.clear();
+    const all = S.allBlocks;
+    for (let i = 0; i < all.length; i++) {
+      const b = all[i];
+      if (b) _renderByIdMap.set(b.id, b);
+    }
+
+    const isEdit = S.state === 'edit';
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if (!c) continue;
+      const bA = _renderByIdMap.get(c.blockAId);
+      const bB = _renderByIdMap.get(c.blockBId);
+      if (!bA || !bB || bA.isDisabled || bB.isDisabled || bA._depletedDisabled || bB._depletedDisabled) continue;
+
+      _vRopePA.set(c.localAnchorA?.x || 0, c.localAnchorA?.y || 0, c.localAnchorA?.z || 0);
+      bA.m.localToWorld(_vRopePA);
+      _vRopePB.set(c.localAnchorB?.x || 0, c.localAnchorB?.y || 0, c.localAnchorB?.z || 0);
+      bB.m.localToWorld(_vRopePB);
+
+      if (c.type === 'rope') {
+        const dist = _vRopePA.distanceTo(_vRopePB);
+        const maxL = Math.max(0.2, Number(c.maxLength) || 4.0);
+        const sag = Math.max(0, (maxL - dist) * 0.32);
+        _vRopeMid.lerpVectors(_vRopePA, _vRopePB, 0.5);
+        _vRopeMid.y -= sag;
+
+        const segs = 8;
+        const radius = clamp(Number(c.thickness) || 0.08, 0.015, 0.6) * 0.5;
+        _ropeColorTmp.set(c.color || '#ffce3a');
+
+        for (let s = 0; s < segs && usedSegs < MAX_ROPE_INSTANCES; s++) {
+          evalQuadBezier(_vRopePA, _vRopeMid, _vRopePB, s / segs, _vSegStart);
+          evalQuadBezier(_vRopePA, _vRopeMid, _vRopePB, (s + 1) / segs, _vSegEnd);
+          const segLen = _vSegStart.distanceTo(_vSegEnd);
+          if (segLen < 0.005) continue;
+
+          _ropeDummy.position.lerpVectors(_vSegStart, _vSegEnd, 0.5);
+          _ropeDummy.lookAt(_vSegEnd);
+          _ropeDummy.scale.set(radius, radius, segLen * 1.04);
+          _ropeDummy.updateMatrix();
+
+          _ropeInstMesh.setMatrixAt(usedSegs, _ropeDummy.matrix);
+          _ropeInstMesh.setColorAt(usedSegs, _ropeColorTmp);
+          usedSegs++;
+        }
+      } else if (c.type === 'weld' && isEdit) {
+        let line = _weldLinePool[usedWelds];
+        if (!line) {
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(6), 3));
+          line = new THREE.Line(geo, _weldLineMat);
+          line.renderOrder = 995;
+          line.userData.noCollider = true;
+          _ropeVisualGroup.add(line);
+          _weldLinePool.push(line);
+        }
+        const attr = line.geometry.attributes.position;
+        const arr = attr.array;
+        arr[0] = _vRopePA.x; arr[1] = _vRopePA.y; arr[2] = _vRopePA.z;
+        arr[3] = _vRopePB.x; arr[4] = _vRopePB.y; arr[5] = _vRopePB.z;
+        attr.needsUpdate = true;
+        line.visible = true;
+        usedWelds++;
+      }
+    }
   }
 
-  for (let i = 0; i < list.length; i++) {
-    const c = list[i];
-    if (!c) continue;
-    const bA = byId.get(c.blockAId);
-    const bB = byId.get(c.blockBId);
-    if (!bA || !bB || bA._depletedDisabled || bB._depletedDisabled) continue;
-
-    const pA = new THREE.Vector3(c.localAnchorA?.x || 0, c.localAnchorA?.y || 0, c.localAnchorA?.z || 0);
-    bA.m.localToWorld(pA);
-    const pB = new THREE.Vector3(c.localAnchorB?.x || 0, c.localAnchorB?.y || 0, c.localAnchorB?.z || 0);
-    bB.m.localToWorld(pB);
-
-    if (c.type === 'rope') {
-      const dist = pA.distanceTo(pB);
-      const maxL = Math.max(0.2, Number(c.maxLength) || 4.0);
-      const sag = Math.max(0, (maxL - dist) * 0.32);
-      const mid = pA.clone().lerp(pB, 0.5);
-      mid.y -= sag;
-
-      const curve = new THREE.QuadraticBezierCurve3(pA, mid, pB);
-      const segs = 8;
-      const radius = clamp(Number(c.thickness) || 0.08, 0.015, 0.6) * 0.5;
-      const ropeHex = c.color || '#ffce3a';
-      const mat = new THREE.MeshBasicMaterial({ color: ropeHex });
-
-      for (let s = 0; s < segs; s++) {
-        curve.getPoint(s / segs, _vSegStart);
-        curve.getPoint((s + 1) / segs, _vSegEnd);
-        const segLen = _vSegStart.distanceTo(_vSegEnd);
-        if (segLen < 0.005) continue;
-        const segMesh = new THREE.Mesh(_ropeUnitCylGeo, mat);
-        segMesh.position.lerpVectors(_vSegStart, _vSegEnd, 0.5);
-        segMesh.lookAt(_vSegEnd);
-        segMesh.scale.set(radius, radius, segLen * 1.04);
-        segMesh.userData.noCollider = true;
-        _ropeVisualGroup.add(segMesh);
-      }
-    } else if (c.type === 'weld' && S.state === 'edit') {
-      const geo = new THREE.BufferGeometry().setFromPoints([pA, pB]);
-      const mat = new THREE.LineBasicMaterial({ color: 0x00e676, depthTest: false });
-      const line = new THREE.Line(geo, mat);
-      line.renderOrder = 995;
-      line.userData.noCollider = true;
-      _ropeVisualGroup.add(line);
+  if (_ropeInstMesh) {
+    _ropeInstMesh.count = usedSegs;
+    _ropeInstMesh.visible = usedSegs > 0;
+    if (usedSegs > 0) {
+      _ropeInstMesh.instanceMatrix.needsUpdate = true;
+      if (_ropeInstMesh.instanceColor) _ropeInstMesh.instanceColor.needsUpdate = true;
     }
+  }
+  for (let i = usedWelds; i < _weldLinePool.length; i++) {
+    _weldLinePool[i].visible = false;
   }
 }
 
@@ -2040,11 +2142,14 @@ export function updateDynamicBlocksPhysics(dt, player) {
   // 2. Сборка сваренных кластеров
   const clusters = buildWeldedPhysicsClusters();
   if (clusters.length === 0) {
-    renderPhysicsConstraintsVisuals();
     return;
   }
 
-  const byId = new Map();
+  rebuildConstraintPairSet();
+  _physByIdMap.clear();
+  _physSolidList.length = 0;
+  _physLiquidList.length = 0;
+  const byId = _physByIdMap;
   for (let i = 0; i < all.length; i++) {
     const b = all[i];
     if (!b) continue;
@@ -2053,9 +2158,20 @@ export function updateDynamicBlocksPhysics(dt, player) {
     b._riderOffsetX = 0;
     b._riderOffsetZ = 0;
     b._riderIsPlayer = false;
+    b._physVisualDirty = false;
     b._frameStartX = b.m.position.x;
     b._frameStartY = b.m.position.y;
     b._frameStartZ = b.m.position.z;
+    if (b.isDisabled || b._depletedDisabled || b._isCarriedByPlayer) continue;
+    if (b.matterState === 'solid') {
+      if ((!b.components || b.components.physics?.enabled) && !(b.logicRuntime && b.logicRuntime.ghostOpen)) {
+        _physSolidList.push(b);
+      }
+    } else if (b.matterState === 'liquid') {
+      if ((!b.components || b.components.physics?.enabled) && b.liquidPhysicsEnabled !== false) {
+        _physLiquidList.push(b);
+      }
+    }
   }
 
   // 3. Определение веса стоящего сверху игрока / NPC
@@ -2202,11 +2318,9 @@ export function updateDynamicBlocksPhysics(dt, player) {
     cl._suppressAntiGravOnLand = false;
     for (let mi = 0; mi < cl.members.length; mi++) {
       const mb = cl.members[mi];
-      for (let li = 0; li < all.length; li++) {
-        const liq = all[li];
-        if (liq === mb || liq._depletedDisabled || liq.matterState !== 'liquid') continue;
-        if (liq.components && !liq.components.physics?.enabled) continue;
-        if (liq.liquidPhysicsEnabled === false) continue;
+      for (let li = 0; li < _physLiquidList.length; li++) {
+        const liq = _physLiquidList[li];
+        if (liq === mb) continue;
         if (mb.x1 > liq.x0 && mb.x0 < liq.x1 && mb.z1 > liq.z0 && mb.z0 < liq.z1 && mb.y1 > liq.y0 && mb.y0 < liq.y1) {
           cl.anyInLiquid = true;
           break;
@@ -2304,11 +2418,9 @@ export function updateDynamicBlocksPhysics(dt, player) {
       }
 
       let inLiq = false;
-      for (let li = 0; li < all.length; li++) {
-        const liq = all[li];
-        if (liq === mb || liq._depletedDisabled || liq.matterState !== 'liquid') continue;
-        if (liq.components && !liq.components.physics?.enabled) continue;
-        if (liq.liquidPhysicsEnabled === false) continue;
+      for (let li = 0; li < _physLiquidList.length; li++) {
+        const liq = _physLiquidList[li];
+        if (liq === mb) continue;
 
         if (
           mb.x1 > liq.x0 && mb.x0 < liq.x1 &&
@@ -2332,6 +2444,21 @@ export function updateDynamicBlocksPhysics(dt, player) {
             forceZ += (liq.axisX.z * (liq.conveyorVx || 0) + liq.axisZ.z * (liq.conveyorVz || 0)) * 32 * subRatio;
           }
           break;
+        }
+      }
+      if (!inLiq && S.worldSettings?.oceanSettings?.enabled) {
+        const oceanY = sampleGlobalOceanHeight(mb.m.position.x, mb.m.position.z, S.time || 0);
+        if (mb.y0 < oceanY) {
+          inLiq = true;
+          anyInLiquid = true;
+          const oBlk = getGlobalOceanVirtualBlock(mb.m.position.x, mb.m.position.z);
+          interactTargetWithLiquid(mb, oBlk, dt);
+          maxLiqDrag = Math.max(maxLiqDrag, clamp(Number(oBlk.liquidDrag) || 3.6, 1.5, 25));
+
+          const subH = clamp(oceanY - mb.y0, 0, mb.h);
+          const subRatio = clamp(subH / Math.max(0.15, mb.h), 0, 1.0);
+          const maxBuoyancyKg = clamp(Number(oBlk.liquidBuoyancy) || 85, 1, 5000);
+          memberVertForce += subRatio * maxBuoyancyKg * worldGrav;
         }
       }
       mb.physInLiquid = inLiq;
@@ -2446,14 +2573,14 @@ export function updateDynamicBlocksPhysics(dt, player) {
         const bMovable = Boolean(clB && !clB.isStaticAnchored && !clB.members.some(m => m._isCarriedByPlayer));
         if (!aMovable && !bMovable) continue;
 
-        const pA = new THREE.Vector3(c.localAnchorA?.x || 0, c.localAnchorA?.y || 0, c.localAnchorA?.z || 0);
-        bA.m.localToWorld(pA);
-        const pB = new THREE.Vector3(c.localAnchorB?.x || 0, c.localAnchorB?.y || 0, c.localAnchorB?.z || 0);
-        bB.m.localToWorld(pB);
+        _vRopePA.set(c.localAnchorA?.x || 0, c.localAnchorA?.y || 0, c.localAnchorA?.z || 0);
+        bA.m.localToWorld(_vRopePA);
+        _vRopePB.set(c.localAnchorB?.x || 0, c.localAnchorB?.y || 0, c.localAnchorB?.z || 0);
+        bB.m.localToWorld(_vRopePB);
 
-        const dx = pB.x - pA.x;
-        const dy = pB.y - pA.y;
-        const dz = pB.z - pA.z;
+        const dx = _vRopePB.x - _vRopePA.x;
+        const dy = _vRopePB.y - _vRopePA.y;
+        const dz = _vRopePB.z - _vRopePA.z;
         const dist = Math.hypot(dx, dy, dz);
         const maxL = Math.max(0.15, Number(c.maxLength) || 4.0);
         const maxAllowed = maxL * (1.0 + (Number(c.springiness) || 0) * 0.35);
@@ -2519,17 +2646,21 @@ export function updateDynamicBlocksPhysics(dt, player) {
       if (!b.components?.physics?.enabled || b.matterState !== 'solid') continue;
       b.physGrounded = false;
 
-      for (let j = 0; j < all.length; j++) {
-        const other = all[j];
-        if (other === b || other._depletedDisabled || other._isCarriedByPlayer) continue;
-        if (cl.members.includes(other)) continue;
+      const bShape = (!b.colliderShape || b.colliderShape === 'auto') ? (b.shape || 'box') : b.colliderShape;
+      for (let j = 0; j < _physSolidList.length; j++) {
+        const other = _physSolidList[j];
+        if (other === b || other._physCluster === cl) continue;
+
+        const overlapX = Math.min(b.x1, other.x1) - Math.max(b.x0, other.x0);
+        if (overlapX <= 0) continue;
+        const overlapY = Math.min(b.y1, other.y1) - Math.max(b.y0, other.y0);
+        if (overlapY <= 0) continue;
+        const overlapZ = Math.min(b.z1, other.z1) - Math.max(b.z0, other.z0);
+        if (overlapZ <= 0) continue;
+
         if (areBlocksLinkedByConstraint(b, other)) continue;
-        if (other.components && !other.components.physics?.enabled) continue;
-        if (other.matterState !== 'solid') continue;
-        if (other.logicRuntime && other.logicRuntime.ghostOpen) continue;
 
         let colHit = null;
-        const bShape = (!b.colliderShape || b.colliderShape === 'auto') ? (b.shape || 'box') : b.colliderShape;
         const oShape = (!other.colliderShape || other.colliderShape === 'auto') ? (other.shape || 'box') : other.colliderShape;
 
         if (bShape === 'torus') {
@@ -2743,14 +2874,14 @@ export function updateDynamicBlocksPhysics(dt, player) {
       const bMovable = Boolean(clB && !clB.isStaticAnchored && !clB.members.some(m => m._isCarriedByPlayer));
       if (!aMovable && !bMovable) continue;
 
-      const pA = new THREE.Vector3(c.localAnchorA?.x || 0, c.localAnchorA?.y || 0, c.localAnchorA?.z || 0);
-      bA.m.localToWorld(pA);
-      const pB = new THREE.Vector3(c.localAnchorB?.x || 0, c.localAnchorB?.y || 0, c.localAnchorB?.z || 0);
-      bB.m.localToWorld(pB);
+      _vRopePA.set(c.localAnchorA?.x || 0, c.localAnchorA?.y || 0, c.localAnchorA?.z || 0);
+      bA.m.localToWorld(_vRopePA);
+      _vRopePB.set(c.localAnchorB?.x || 0, c.localAnchorB?.y || 0, c.localAnchorB?.z || 0);
+      bB.m.localToWorld(_vRopePB);
 
-      const dx = pB.x - pA.x;
-      let dy = pB.y - pA.y;
-      const dz = pB.z - pA.z;
+      const dx = _vRopePB.x - _vRopePA.x;
+      let dy = _vRopePB.y - _vRopePA.y;
+      const dz = _vRopePB.z - _vRopePA.z;
       const dist = Math.hypot(dx, dy, dz);
       const maxL = Math.max(0.15, Number(c.maxLength) || 4.0);
       const maxAllowed = maxL * (1.0 + (Number(c.springiness) || 0) * 0.35);
@@ -2774,10 +2905,10 @@ export function updateDynamicBlocksPhysics(dt, player) {
         const sB = wB / wSum;
 
         if (aMovable && wA > 0) {
-          transformWeldedCluster(clA, nx * excess * sA, ny * excess * sA, nz * excess * sA, null, null);
+          transformWeldedCluster(clA, nx * excess * sA, ny * excess * sA, nz * excess * sA, null, null, true);
         }
         if (bMovable && wB > 0) {
-          transformWeldedCluster(clB, -nx * excess * sB, -ny * excess * sB, -nz * excess * sB, null, null);
+          transformWeldedCluster(clB, -nx * excess * sB, -ny * excess * sB, -nz * excess * sB, null, null, true);
         }
 
         // Гасим скорость, направленную на растяжение троса, чтобы доска моста не падала и не дёргалась каждый кадр
@@ -2918,6 +3049,14 @@ export function updateDynamicBlocksPhysics(dt, player) {
       mb.physWy = cl.wy;
       mb.physWz = cl.wz;
       if (cl.anyGrounded) mb.physGrounded = true;
+      if (mb._physVisualDirty) {
+        mb._physVisualDirty = false;
+        if (mb.cpVisualGroup) {
+          mb.cpVisualGroup.position.copy(mb.m.position);
+          mb.cpVisualGroup.rotation.copy(mb.m.rotation);
+        }
+        if (mb.haloSprite) mb.haloSprite.position.copy(mb.m.position);
+      }
     }
   }
 
@@ -2939,9 +3078,7 @@ export function updateDynamicBlocksPhysics(dt, player) {
       player._groundedAnimTimer = 0.18;
     }
   }
-
-  renderPhysicsConstraintsVisuals();
-} 
+}
 
 export function findNearestWorldItem(player, maxDist = 4.2) {
   if (!player) return null;
@@ -3265,6 +3402,7 @@ function spawnOptimizedDroppedItem(itemData, x, y, z, vx = 0, vy = 3.2, vz = 0) 
 
 export function dealDamage(target, amount, attacker = null, customKnockback = 8, opts = null) {
   if (!target || target.isDisabled || !target.hpEnabled || amount <= 0) return false;
+  if (isPlayerGodModeActive(target)) return false;
   if (target.isP && S.playerDead) return false;
   if (target._deadCooldown > 0 || target._permanentlyDead) return false;
 
@@ -3278,6 +3416,7 @@ export function dealDamage(target, amount, attacker = null, customKnockback = 8,
     target.hp = Math.max(0, (target.hp ?? 100) - amount);
     target.hpBarTimer = 3.5;
     sfx.hit();
+    if ((target.freezeStacks || 0) > 0) notifyFrozenTargetHit(target, amount);
     spawnDamageParticles(target);
     refreshEntityTagWithHP(target);
     if (!attacker || attacker === S.player || isLocalNpcAuthority()) {
@@ -3339,6 +3478,7 @@ export function dealDamage(target, amount, attacker = null, customKnockback = 8,
     }
   }
 
+  amount = Math.max(1, Math.round(amount * getStatusIncomingDamageMultiplier(target, opts?.damageSource)));
   target.hp = Math.max(0, target.hp - amount);
   target.hpBarTimer = 3.5;
   target._lastCombatTime = S.time || 0;
@@ -3375,7 +3515,12 @@ export function dealDamage(target, amount, attacker = null, customKnockback = 8,
     }
   }
 
+  const wasFrozen = isEntityFrozen(target);
   const isFatal = target.hp <= 0;
+
+  if (!isFatal && wasFrozen) {
+    notifyFrozenTargetHit(target, amount);
+  }
 
   if (!isFatal && !opts?.skipAutoRagdoll && !target.isRemotePlayer) {
     let impDirX = opts?.impDirX ?? 0;
@@ -3413,6 +3558,7 @@ export function dealDamage(target, amount, attacker = null, customKnockback = 8,
       hp: target.hp,
       maxHp: target.maxHp,
       fatal: isFatal,
+      frozen: wasFrozen,
       chat: target.chat
     });
   }
@@ -3421,12 +3567,24 @@ export function dealDamage(target, amount, attacker = null, customKnockback = 8,
   if (target.isP) updateShopUI();
 
   if (isFatal) {
+    const diedDrowned = opts?.damageSource === 'drown';
+    const diedBurned = !diedDrowned && Boolean(opts?.damageSource === 'burn' || getEffectStacks(target, 'burn') > 0);
     if (target.isP) {
       if (target.carriedItem) dropHeldOrCarriedItem(target, 2.0);
-      oofRespawn('💀 Твоё здоровье упало до 0!');
+      const deathMsg = wasFrozen
+        ? '❄️ Тебя разбили вдребезги вместе со льдом!'
+        : (diedDrowned
+          ? '🫧 Ты утонул! Закончился воздух.'
+          : (diedBurned ? '🔥 Ты сгорел дотла!' : '💀 Твоё здоровье упало до 0!'));
+      oofRespawn(deathMsg, { charred: diedBurned, frozen: wasFrozen });
     } else {
-      sfx.oof();
-      spawnDeathShatter(target);
+      if (wasFrozen) {
+        spawnFrozenShatter(target);
+        clearTargetStatusEffects(target);
+      } else {
+        sfx.oof();
+        spawnDeathShatter(target, { charred: diedBurned });
+      }
 
       let respawnDelaySec = 3.5;
       let isPermanentDeath = false;
@@ -4103,6 +4261,34 @@ function applyRagdollRigPose(ent, rd) {
   }
 }
 
+function isBloodRelatedGasBlock(gasBlock) {
+  if (!gasBlock || gasBlock.matterState !== 'gas') return false;
+  if (gasBlock.effectSource === 'burn' || gasBlock.effectSource === 'freeze') return false;
+  if (gasBlock.gasType === 'blood') return true;
+  if (/кров|blood/i.test(gasBlock.label || '')) return true;
+  // Проверка багрово-кровавого цвета газа
+  const hex = String(gasBlock.colorHex || '').replace('#', '').trim();
+  if (hex.length === 6) {
+    const num = parseInt(hex, 16);
+    if (!Number.isNaN(num)) {
+      const r = (num >> 16) & 255;
+      const g = (num >> 8) & 255;
+      const b = num & 255;
+      if (r >= 95 && r >= g * 1.9 && r >= b * 1.8 && g <= 95 && b <= 95) return true;
+    }
+  }
+  return false;
+}
+
+function applyGasBlockNausea(ent, gasBlock, dt) {
+  if (!ent || !isBloodRelatedGasBlock(gasBlock)) return;
+  ent._gasNauseaAccum = (ent._gasNauseaAccum || 0) + dt;
+  if (ent._gasNauseaAccum >= 1.25) {
+    ent._gasNauseaAccum = 0;
+    applyStatusEffect(ent, 'nausea', 1);
+  }
+}
+
 export function updateEntityRagdollPhysics(ent, dt) {
   const rd = ent?.ragdoll;
   if (!rd) return false;
@@ -4142,11 +4328,14 @@ export function updateEntityRagdollPhysics(ent, dt) {
   const ph = 0.92;
 
   let inLiq = false;
+  let activeRdLiq = null;
   for (let i = 0; i < S.allBlocks.length; i++) {
     const b = S.allBlocks[i];
-    if (!b || b.isDisabled || b._depletedDisabled || b.matterState !== 'liquid') continue;
+    if (!b || b.isDisabled || b._depletedDisabled || b._evaporated || b.matterState !== 'liquid') continue;
     if (testPlayerOBB(ent.x, ent.y, ent.z, pr, ph, b)) {
       inLiq = true;
+      activeRdLiq = b;
+      interactTargetWithLiquid(ent, b, dt);
       if (b.damageOnContact > 0 && (ent._hazardDamageCd || 0) <= 0) {
         ent._hazardDamageCd = 0.55;
         dealDamage(ent, b.damageOnContact, null, 2, { skipAutoRagdoll: true });
@@ -4159,7 +4348,16 @@ export function updateEntityRagdollPhysics(ent, dt) {
       break;
     }
   }
+  if (!inLiq && S.worldSettings?.oceanSettings?.enabled) {
+    const oceanY = sampleGlobalOceanHeight(ent.x, ent.z, S.time || 0);
+    if (ent.y < oceanY) {
+      inLiq = true;
+      activeRdLiq = getGlobalOceanVirtualBlock(ent.x, ent.z);
+      interactTargetWithLiquid(ent, activeRdLiq, dt);
+    }
+  }
   ent.inLiquid = inLiq;
+  ent.currentLiquidBlock = activeRdLiq;
 
   if (inLiq) {
     rd.vy = clamp(rd.vy - grav * 0.22 * dt, -5, 4);
@@ -4193,6 +4391,7 @@ export function updateEntityRagdollPhysics(ent, dt) {
       triggerBlockLogic(b, 'touch', ent);
     }
     if (b.matterState === 'gas') {
+      applyGasBlockNausea(ent, b, dt);
       if (b.bounciness > 0) rd.vy = b.bounciness;
       if (b.teleportToCheckpoint) {
         if (ent.isP) oofRespawn('☁️ Газовая ловушка уничтожила тебя!');
@@ -4302,7 +4501,10 @@ export function updateEntityRagdollPhysics(ent, dt) {
   }
 
   // Падение в бездну
-  if (ent.y < -18) {
+  const rdAbyssY = S.worldSettings?.oceanSettings?.enabled
+    ? Math.min(-28, (Number(S.worldSettings.oceanSettings.levelY) ?? -1.5) - 38)
+    : -18;
+  if (ent.y < rdAbyssY) {
     if (ent.isP && !S.playerDead) {
       oofRespawn('☁️ Ты улетел в бездну!');
     } else if (!ent.isP && !(ent._deadCooldown > 0)) {
@@ -4636,9 +4838,10 @@ export function performPlayerMeleeAttack(isSpecialKey = false) {
   const reach = isMeleeItem ? (Number(item.range) || 4.4) : 3.4;
   const hitRadius = isMeleeItem ? (Number(item.radius) || 2.2) : 1.5;
   const equipBonus = Number(item?.equipStats?.damageBonus) || 0;
-  const dmg = isMeleeItem
+  const rawDmg = isMeleeItem
     ? Math.max(0, Number(item.damage) + equipBonus)
     : (player.meleeDamage || 25) + equipBonus;
+  const dmg = rawDmg > 0 ? Math.max(1, Math.round(rawDmg * getStatusDamageDealtMultiplier(player))) : 0;
   const kb = isMeleeItem ? (Number(item.knockback) || 10) : 8;
 
   // Разворачиваем персонажа по направлению удара (взгляда камеры)
@@ -5415,15 +5618,40 @@ export function triggerBlockSpawner(box) {
   }
 }
 
-export function oofRespawn(msg) {
+export function oofRespawn(msg, opts = null) {
   const player = S.player;
   if (!player || S.playerDead) return;
+  // В Режиме Бога игрок не может умереть (при падении в бездну возвращаем на чекпоинт)
+  if (isPlayerGodModeActive(player)) {
+    const abyssY = S.worldSettings?.oceanSettings?.enabled
+      ? Math.min(-28, (Number(S.worldSettings.oceanSettings.levelY) ?? -1.5) - 38)
+      : -18;
+    if (player.y < abyssY) {
+      player.x = player.respawnX ?? 0;
+      player.y = (player.respawnY ?? 2) + 1.5;
+      player.z = player.respawnZ ?? 0;
+      player.vy = 0;
+      player.vxKnock = 0;
+      player.vzKnock = 0;
+      if (player.rig?.g) player.rig.g.position.set(player.x, player.y, player.z);
+      showBanner('👑 Режим Бога спас тебя от падения в бездну!', '#ffd700');
+    }
+    return;
+  }
   if (player.carriedPhysicsBlock) {
     dropCarriedPhysicsBlock(player, 1.5);
   }
-  sfx.oof();
 
-  spawnDeathShatter(player);
+  const isFrozenDeath = Boolean(opts?.frozen || isEntityFrozen(player));
+  if (isFrozenDeath) {
+    spawnFrozenShatter(player);
+    clearTargetStatusEffects(player);
+    broadcastMultiplayerPacket({ type: 'player_shatter', frozen: true });
+  } else {
+    sfx.oof();
+    const isCharred = Boolean(opts?.charred || getEffectStacks(player, 'burn') > 0);
+    spawnDeathShatter(player, { charred: isCharred });
+  }
 
   const mode = S.worldSettings.respawnMode || 'instant';
   if (mode === 'instant') {
@@ -5465,6 +5693,7 @@ export function oofRespawn(msg) {
 
 let _lastPhysErrLogAt = 0;
 function runSafeSubsystem(label, fn) {
+  const _t0 = debugBegin(label);
   try {
     fn();
   } catch (err) {
@@ -5473,14 +5702,20 @@ function runSafeSubsystem(label, fn) {
       _lastPhysErrLogAt = now;
       console.error(`[DebiX:${label}]`, err);
     }
+  } finally {
+    debugEnd(label, _t0);
   }
 }
 
 export function update(dt) {
   S.time += dt;
   if (S.contactDamageCooldown > 0) S.contactDamageCooldown -= dt;
+  let _dpT = debugBegin('audio');
   updateAudioEngineRuntime(dt);
+  debugEnd('audio', _dpT);
+  _dpT = debugBegin('multiplayer');
   updateMultiplayerRuntime(dt);
+  debugEnd('multiplayer', _dpT);
 
   // Обновление глобального скрипта мира, скриптов блоков и ИИ NPC
   if (!S.studioMode || S.studioPlaytest) {
@@ -5490,6 +5725,20 @@ export function update(dt) {
 
   const p = S.player;
   if (!p) return;
+
+  // Если разрешение на Режим Бога отозвано — немедленно выключаем режим
+  if (p.godModeActive && !isPlayerGodModeAllowed(p)) {
+    p.godModeActive = false;
+  }
+  // Полёт возможен строго при активном Режиме Бога
+  if (p.isFlying && !isPlayerGodModeActive(p)) {
+    p.isFlying = false;
+    p.vy = 0;
+  }
+  if (isPlayerGodModeActive(p)) {
+    p.hp = p.maxHp;
+    p.oxygen = 100;
+  }
 
   if (p.attackCooldown > 0) p.attackCooldown = Math.max(0, p.attackCooldown - dt);
   if (p.kickCooldown > 0) p.kickCooldown = Math.max(0, p.kickCooldown - dt);
@@ -5561,7 +5810,9 @@ export function update(dt) {
   }
 
   if (p._jumpGraceTimer > 0) p._jumpGraceTimer = Math.max(0, p._jumpGraceTimer - dt);
+  _dpT = debugBegin('blocksLogic');
   updateBlocksLogicRuntime(dt, p);
+  debugEnd('blocksLogic', _dpT);
   runSafeSubsystem('projectiles', () => updateProjectilesAndWorldItems(dt));
   updateAimTrajectoryAndTorch(p, dt);
 
@@ -5600,7 +5851,8 @@ export function update(dt) {
   // Если живой игрок сейчас в рэгдоле — симулируем физику падения до подъёма на ноги
   if (p.ragdoll && (p.ragdoll.active || p.ragdoll.recoverTimer > 0)) {
     const stillInRagdoll = updateEntityRagdollPhysics(p, dt);
-    runSafeSubsystem('dynamicBlocks', () => updateDynamicBlocksPhysics(dt, p));
+  debugEnd('playerPhys', _dpPlayerT);
+  runSafeSubsystem('dynamicBlocks', () => updateDynamicBlocksPhysics(dt, p));
     updateEntityAnimation(p, dt, { moving: false, grounded: false, inLiquid: !!p.inLiquid });
     if (p.hpBarTimer > 0) {
       p.hpBarTimer -= dt;
@@ -5621,6 +5873,7 @@ export function update(dt) {
     }
   }
 
+  const _dpPlayerT = debugBegin('playerPhys');
   const pr = p.colliderRadius || 0.42;
   const ph = p.colliderHeight || 2.5;
 
@@ -5677,6 +5930,14 @@ export function update(dt) {
   }
   p.inLiquid = inLiquid;
   p.currentLiquidBlock = activeLiqBlock;
+  if (S.worldSettings?.oceanSettings?.enabled) {
+    const oceanY = sampleGlobalOceanHeight(p.x, p.z, S.time || 0);
+    if (p.y < oceanY && (!activeLiqBlock || oceanY > activeLiqBlock.y1)) {
+      inLiquid = true;
+      activeLiqBlock = getGlobalOceanVirtualBlock(p.x, p.z);
+      interactTargetWithLiquid(p, activeLiqBlock, dt);
+    }
+  }
 
   const playerWeight = getEntityWeight(p);
   const carriedPhysW = p.carriedPhysicsBlock ? (Number(p.carriedPhysicsBlock.weight) || 15) : 0;
@@ -5692,17 +5953,17 @@ export function update(dt) {
   const prevStamInt = Math.ceil(p.stamina ?? 100);
   const prevExh = !!p.staminaExhausted;
   const sprintMult = updateEntityStaminaAndSprint(p, dt, playerWantsSprint, len > 0.1);
-  const playerSoaked = isEntitySoaked(p);
-  if (p.isSprinting && playerSoaked && S.worldSettings.staminaDrainOnSprint !== false) {
-    const extraStamMult = Math.max(0, getWetStaminaDrainMultiplier(p) - 1);
+  const statusStamMult = getStatusStaminaDrainMultiplier(p);
+  if (p.isSprinting && statusStamMult > 1.001 && S.worldSettings.staminaDrainOnSprint !== false) {
+    const extraStamMult = statusStamMult - 1;
     const baseDrain = Number(S.worldSettings.staminaDrainRate) || 18;
     p.stamina = Math.max(0, (p.stamina ?? 100) - baseDrain * extraStamMult * dt);
   }
   if (Math.ceil(p.stamina ?? 100) !== prevStamInt || !!p.staminaExhausted !== prevExh) {
     updateShopUI();
   }
-  const wetSpdMult = playerSoaked ? 0.92 : 1.0;
-  const spd = ((p.walkSpeed || 7.6) + equipSpdBonus) * spdBoost * sprintMult * carryPenalty * stunMoveMult * wetSpdMult * (inLiquid ? 0.65 : 1.0);
+  const statusSpdMult = getStatusMoveSpeedMultiplier(p);
+  const spd = ((p.walkSpeed || 7.6) + equipSpdBonus) * spdBoost * sprintMult * carryPenalty * stunMoveMult * statusSpdMult * (inLiquid ? 0.65 : 1.0);
   const fx = -Math.sin(S.yaw);
   const fz = -Math.cos(S.yaw);
   const rx = -fz;
@@ -5814,7 +6075,7 @@ export function update(dt) {
     const weightGravMult = clamp(Math.pow(totalEffectiveWeight / 70, 0.35), 0.45, 2.2);
     const weightJumpMult = clamp(Math.pow(70 / totalEffectiveWeight, 0.22), 0.55, 1.35);
     const gravBoost = (p.hasGrav ? 0.62 : 1.0) * weightGravMult;
-    const baseJump = (p.jumpPower || 10.2) * weightJumpMult;
+    const baseJump = (p.jumpPower || 10.2) * weightJumpMult * getStatusJumpMultiplier(p);
 
     const canCoyoteJump = p.grounded || (p._groundedAnimTimer || 0) > 0;
     if (!playerFrozen && (S.keys.Space || S.btnJump)) {
@@ -5834,14 +6095,24 @@ export function update(dt) {
     }
 
     if (inLiquid) {
-      if (activeLiqBlock && activeLiqBlock.liquidPhysicsEnabled !== false) {
+      const wantsDive = !playerFrozen && (
+        S.keys.ControlLeft || S.keys.ControlRight || S.keys.KeyC ||
+        (f > 0.2 && S.pitch < -0.45)
+      );
+      if (playerFrozen) {
+        // Замороженный персонаж тонет в воде
+        p.vy = clamp(p.vy - S.worldSettings.gravity * 0.42 * dt, -7.5, 1.5);
+      } else if (wantsDive) {
+        p.vy = clamp(p.vy - 18.0 * dt, -6.2, 2.0);
+      } else if (activeLiqBlock && activeLiqBlock.liquidPhysicsEnabled !== false) {
         const liqBuoy = Number(activeLiqBlock.liquidBuoyancy) || 45;
-        if (totalEffectiveWeight < liqBuoy * 1.35 && !(S.keys.Space || S.btnJump)) {
-          const floatUp = clamp((liqBuoy * 1.35 - totalEffectiveWeight) * 0.12, 0.5, 5.5);
-          if (p.y + ph * 0.72 < activeLiqBlock.y1) {
-            p.vy = clamp(p.vy + floatUp * dt * 4.0, -3.5, 5.2);
+        if (totalEffectiveWeight < liqBuoy * 1.15 && !(S.keys.Space || S.btnJump)) {
+          // Умеренное погружение без зажатия Space (тяжёлый/неподвижный игрок может уйти под воду и утонуть)
+          const floatUp = clamp((liqBuoy * 1.15 - totalEffectiveWeight) * 0.08, -1.2, 3.2);
+          if (p.y + ph * 0.82 < activeLiqBlock.y1) {
+            p.vy = clamp(p.vy + floatUp * dt * 3.0, -3.5, 3.8);
           } else {
-            p.vy = clamp(p.vy - S.worldSettings.gravity * 0.2 * dt, -2.0, 2.0);
+            p.vy = clamp(p.vy - S.worldSettings.gravity * 0.22 * dt, -2.2, 2.0);
           }
         } else {
           const sinkRate = clamp(0.22 * (totalEffectiveWeight / Math.max(20, liqBuoy)), 0.15, 0.85);
@@ -5894,6 +6165,7 @@ export function update(dt) {
     }
 
     if (b.matterState === 'gas') {
+      applyGasBlockNausea(p, b, dt);
       if (b.bounciness > 0) p.vy = b.bounciness;
       if (b.damageOnContact > 0 && S.contactDamageCooldown <= 0) {
         S.contactDamageCooldown = 0.6;
@@ -6077,7 +6349,10 @@ export function update(dt) {
 
   runSafeSubsystem('dynamicBlocks', () => updateDynamicBlocksPhysics(dt, p));
 
-  if (p.y < -18 && !S.playerDead) {
+  const abyssY = S.worldSettings?.oceanSettings?.enabled
+    ? Math.min(-28, (Number(S.worldSettings.oceanSettings.levelY) ?? -1.5) - 38)
+    : -18;
+  if (p.y < abyssY && !S.playerDead) {
     oofRespawn('☁️ Ты упал с облаков в бездну!');
   }
 
@@ -6433,6 +6708,7 @@ function probeWorldColumnForNPC(wx, refY, wz, rad = 0.36, ph = 2.4, maxClimbH = 
   _npcProbeResult.surfaceY = -Infinity;
   _npcProbeResult.obstacleTopY = -Infinity;
   _npcProbeResult.hasHazard = false;
+  _npcProbeResult.hasWater = false;
   _npcProbeResult.isPit = false;
   _npcProbeResult.interactBlock = null;
 
@@ -6532,6 +6808,24 @@ function probeWorldColumnForNPC(wx, refY, wz, rad = 0.36, ph = 2.4, maxClimbH = 
     }
   }
 
+  // 3. Проверка наличия воды в этой точке (водные блоки и Глобальный Океан), чтобы NPC избегали воды
+  const checkFloorY = bestFloorY !== -Infinity ? bestFloorY : (refY - maxSafeDrop);
+  for (let i = 0; i < _npcNearbyBlocks.length; i++) {
+    const b = _npcNearbyBlocks[i];
+    if (!b || b.matterState !== 'liquid' || b._evaporated || b._frozenFromLiquid) continue;
+    if (wx + rad < b.x0 || wx - rad > b.x1 || wz + rad < b.z0 || wz - rad > b.z1) continue;
+    if (b.y1 > checkFloorY - 0.12 && b.y0 <= refY + ph) {
+      _npcProbeResult.hasWater = true;
+      break;
+    }
+  }
+  if (!_npcProbeResult.hasWater && S.worldSettings?.oceanSettings?.enabled) {
+    const oy = sampleGlobalOceanHeight(wx, wz, S.time || 0);
+    if (oy > checkFloorY - 0.12 && oy >= refY - maxSafeDrop) {
+      _npcProbeResult.hasWater = true;
+    }
+  }
+
   return _npcProbeResult;
 }
 
@@ -6549,7 +6843,7 @@ function computeNpcSubgoalAStar(npc, tx, tz, perceivedJumpH, maxSafeDrop, canJum
   // Если прямая траектория на 2.2м вперёд проходима (ровно, безопасный спуск или запрыгиваемый уступ) — идём прямо
   const pr1 = probeWorldColumnForNPC(npc.x + dirX * 1.15, npc.y, npc.z + dirZ * 1.15, 0.36, 2.4, climbLim, maxSafeDrop);
   const pr2 = probeWorldColumnForNPC(npc.x + dirX * 2.25, npc.y, npc.z + dirZ * 2.25, 0.36, 2.4, climbLim, maxSafeDrop);
-  if (!pr1.wallBlocked && !pr1.isPit && !pr1.hasHazard && !pr2.wallBlocked && !pr2.isPit && !pr2.hasHazard) {
+  if (!pr1.wallBlocked && !pr1.isPit && !pr1.hasHazard && !pr1.hasWater && !pr2.wallBlocked && !pr2.isPit && !pr2.hasHazard && !pr2.hasWater) {
     return { x: tx, z: tz };
   }
 
@@ -6612,6 +6906,9 @@ function computeNpcSubgoalAStar(npc, tx, tz, perceivedJumpH, maxSafeDrop, canJum
 
         if (pr.hasHazard) {
           stepCost += 15.0;
+        }
+        if (pr.hasWater) {
+          stepCost += 20.0;
         }
         if (pr.needsJumpUp) {
           if (!canJump) continue;
@@ -6900,10 +7197,9 @@ export function updateCustomNPCsRuntime(dt, player) {
     npc.vxKnock = (npc.vxKnock || 0) * Math.pow(npcOnIce ? 0.65 : 0.05, dt);
     npc.vzKnock = (npc.vzKnock || 0) * Math.pow(npcOnIce ? 0.65 : 0.05, dt);
 
-    const npcSoaked = isEntitySoaked(npc);
     const npcWetWeightMult = getWetWeightMultiplier(npc);
-    const walkSpd = clamp(Number(navMod.walkSpeed) || 5.4, 1.5, 24) * (npcSoaked ? 0.92 : 1.0);
-    const jumpPwr = clamp(Number(navMod.jumpPower) || 10.2, 4.0, 30) / Math.pow(npcWetWeightMult, 0.28);
+    const walkSpd = clamp(Number(navMod.walkSpeed) || 5.4, 1.5, 24) * getStatusMoveSpeedMultiplier(npc);
+    const jumpPwr = (clamp(Number(navMod.jumpPower) || 10.2, 4.0, 30) / Math.pow(npcWetWeightMult, 0.28)) * getStatusJumpMultiplier(npc);
     const effGrav = grav * clamp(Number(physMod.gravityScale) || 1.0, 0.2, 3.0);
 
     if (npc.grounded || npc._supportY === undefined) {
@@ -7208,7 +7504,7 @@ export function updateCustomNPCsRuntime(dt, player) {
 
             const prCand = probeWorldColumnForNPC(candX, npc.y, candZ, 0.36, 2.4, perceivedJumpH, maxSafeDrop);
             // Разрешаем любые точки на том же уровне, на возвышенностях (до perceivedJumpH) и на нижних ярусах (до maxSafeDrop)!
-            if (!prCand.isPit && !prCand.wallBlocked && !prCand.hasHazard) {
+            if (!prCand.isPit && !prCand.wallBlocked && !prCand.hasHazard && !prCand.hasWater) {
               chosenX = candX;
               chosenZ = candZ;
               break;
@@ -7250,8 +7546,9 @@ export function updateCustomNPCsRuntime(dt, player) {
     // Расчёт спринта и стамины для NPC (глупые сжигают всю стамину сразу, умные расходуют тактически)
     const npcWantsSprint = decideNpcSprintIntent(npc, activeTarget, moving, tacticalState);
     const npcSprintMult = updateEntityStaminaAndSprint(npc, dt, npcWantsSprint, moving);
-    if (npc.isSprinting && npcSoaked && S.worldSettings.staminaDrainOnSprint !== false) {
-      const extraStamMult = Math.max(0, getWetStaminaDrainMultiplier(npc) - 1);
+    const npcStamMult = getStatusStaminaDrainMultiplier(npc);
+    if (npc.isSprinting && npcStamMult > 1.001 && S.worldSettings.staminaDrainOnSprint !== false) {
+      const extraStamMult = npcStamMult - 1;
       const baseDrain = Number(S.worldSettings.staminaDrainRate) || 18;
       npc.stamina = Math.max(0, (npc.stamina ?? 100) - baseDrain * extraStamMult * dt);
     }
@@ -7272,12 +7569,14 @@ export function updateCustomNPCsRuntime(dt, player) {
       const nr = npc.colliderRadius || 0.42;
       const nh = npc.colliderHeight || 2.5;
 
-      // Проверка жидкости (вода / лава / кислота) и срабатывание touch-триггеров
+      // Проверка жидкости (водные блоки + Глобальный Океан) и срабатывание touch-триггеров
       let inLiquid = false;
+      let activeNpcLiq = null;
       for (let i = 0; i < _npcNearbyBlocks.length; i++) {
         const b = _npcNearbyBlocks[i];
-        if (b.matterState === 'liquid' && testPlayerOBB(npc.x, npc.y, npc.z, nr, nh, b)) {
+        if (b.matterState === 'liquid' && !b._evaporated && testPlayerOBB(npc.x, npc.y, npc.z, nr, nh, b)) {
           inLiquid = true;
+          activeNpcLiq = b;
           interactTargetWithLiquid(npc, b, dt);
           if (physMod.hazardDamage) {
             if ((b.components?.interaction?.enabled && b.interactionData?.trigger === 'touch') || (b.logicData && b.logicData.trigger === 'touch')) {
@@ -7299,7 +7598,41 @@ export function updateCustomNPCsRuntime(dt, player) {
           break;
         }
       }
+      if (S.worldSettings?.oceanSettings?.enabled) {
+        const oceanY = sampleGlobalOceanHeight(npc.x, npc.z, S.time || 0);
+        if (npc.y < oceanY && (!activeNpcLiq || oceanY > activeNpcLiq.y1)) {
+          inLiquid = true;
+          activeNpcLiq = getGlobalOceanVirtualBlock(npc.x, npc.z);
+          interactTargetWithLiquid(npc, activeNpcLiq, dt);
+        }
+      }
       npc.inLiquid = inLiquid;
+      npc.currentLiquidBlock = activeNpcLiq;
+
+      // Если NPC оказался в воде — немедленно ищет ближайшую твёрдую сушу (берег) и выбирается на неё
+      if (inLiquid && !npcFrozen && (npc.stunTimer || 0) <= 0) {
+        npc._shoreScanTimer = (npc._shoreScanTimer || 0) - dt;
+        if (npc._shoreScanTimer <= 0 || !npc._shoreTarget) {
+          npc._shoreScanTimer = 0.35;
+          npc._shoreTarget = findNearestDryShoreForNpc(npc, 40);
+        }
+        if (npc._shoreTarget) {
+          const sdx = npc._shoreTarget.x - npc.x;
+          const sdz = npc._shoreTarget.z - npc.z;
+          const sd = Math.hypot(sdx, sdz) || 1;
+          desiredMoveX = sdx / sd;
+          desiredMoveZ = sdz / sd;
+          moving = true;
+          // Подойдя к краю берега, выпрыгиваем из воды на твёрдую поверхность
+          if (sd < 1.5 && npc._shoreTarget.y >= npc.y - 0.15 && (npc._shoreHopCd || 0) <= 0) {
+            npc._shoreHopCd = 0.65;
+            npc.vy = Math.max(npc.vy || 0, jumpPwr * 0.86);
+          }
+        }
+      } else {
+        npc._shoreTarget = null;
+      }
+      if (npc._shoreHopCd > 0) npc._shoreHopCd = Math.max(0, npc._shoreHopCd - dt);
 
       // Оценка уступов, ступенек, спусков и обрывов по курсу движения (ближний и дальний луч)
       if (moving && npc.grounded && !inLiquid) {
@@ -7343,8 +7676,8 @@ export function updateCustomNPCsRuntime(dt, player) {
             requiredClimbH = wallH;
           }
         }
-        // В) Впереди настоящая глубокая пропасть (глубже maxSafeDrop) или лава
-        else if (prAhead.isPit || prAhead.hasHazard) {
+        // В) Впереди пропасть, лава или вода (NPC избегают воды по умолчанию)
+        else if (prAhead.isPit || prAhead.hasHazard || prAhead.hasWater) {
           if (navMod.canJump && navMod.jumpGaps) {
             let foundLanding = false;
             for (let testD = 2.0; testD <= perceivedJumpDist + 0.4; testD += 1.0) {
@@ -7426,13 +7759,18 @@ export function updateCustomNPCsRuntime(dt, player) {
         }
       } 
 
-      // Вертикальная физика (Гравитация и плавание)
+      // Вертикальная физика (Гравитация, плавание к поверхности и утопление при заморозке / запрете плавания)
       const prevVy = npc.vy || 0;
       if (inLiquid) {
-        if (physMod.canSwim !== false) {
-          npc.vy = clamp((npc.vy || 0) + 12 * dt, -3.5, 4.8);
+        if (npcFrozen || physMod.canSwim === false) {
+          npc.vy = clamp((npc.vy || 0) - effGrav * 0.35 * dt, -6.8, 2.5);
         } else {
-          npc.vy = clamp((npc.vy || 0) - effGrav * 0.3 * dt, -6.0, 4.0);
+          const targetFloatY = (activeNpcLiq ? activeNpcLiq.y1 : npc.y) - nh * 0.72;
+          if (npc.y < targetFloatY) {
+            npc.vy = clamp((npc.vy || 0) + 14 * dt, -3.5, 4.8);
+          } else {
+            npc.vy = clamp((npc.vy || 0) - effGrav * 0.18 * dt, -2.5, 2.5);
+          }
         }
       } else {
         npc.vy = Math.max(-32, (npc.vy || 0) - effGrav * dt);
@@ -7483,6 +7821,7 @@ export function updateCustomNPCsRuntime(dt, player) {
         }
 
         if (b.matterState === 'gas') {
+          applyGasBlockNausea(npc, b, dt);
           if (b.bounciness > 0) npc.vy = b.bounciness;
           continue;
         }
@@ -7564,7 +7903,10 @@ export function updateCustomNPCsRuntime(dt, player) {
         }
       }
 
-      if (npc.y < -18 && !(npc._deadCooldown > 0)) {
+      const npcAbyssY = S.worldSettings?.oceanSettings?.enabled
+        ? Math.min(-28, (Number(S.worldSettings.oceanSettings.levelY) ?? -1.5) - 38)
+        : -18;
+      if (npc.y < npcAbyssY && !(npc._deadCooldown > 0)) {
         if (npc.hpEnabled) {
           dealDamage(npc, (npc.maxHp || 100) * 10, null, 0);
         } else {

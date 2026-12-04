@@ -11,7 +11,7 @@ import {
   CHAT_LINES,
   showBanner
 } from '../core/State.js';
-import { cv, scene } from '../core/SceneManager.js';
+import { cv, scene, camera } from '../core/SceneManager.js';
 import { sfx } from '../core/AudioEngine.js';
 import {
   createRobloxRig,
@@ -424,8 +424,14 @@ export function initQueueAndPlayer() {
 export function refreshQueueTags() {
   for (let i = 0; i < S.queueLine.length; i++) {
     const e = S.queueLine[i];
+    const changed = e.qIdx !== i || e._tagDirty === undefined;
     e.qIdx = i;
-    refreshEntityTagWithHP(e);
+    if (e.isP) {
+      refreshEntityTagWithHP(e);
+      e._tagDirty = false;
+    } else if (changed) {
+      e._tagDirty = true;
+    }
   }
   if (!S.player || S.queueLine.length === 0) return;
 
@@ -860,11 +866,19 @@ export const HeavenQueueGame = {
       });
     }
 
+    const camX = camera.position.x;
+    const camY = camera.position.y;
+    const camZ = camera.position.z;
+    let tagRedrawBudget = 3;
+
     for (let i = 0; i < S.queueLine.length; i++) {
       const e = S.queueLine[i];
       if (e.hpBarTimer > 0) {
         e.hpBarTimer -= dt;
-        if (e.hpBarTimer <= 0) refreshEntityTagWithHP(e);
+        if (e.hpBarTimer <= 0) {
+          if (e.isP) refreshEntityTagWithHP(e);
+          else e._tagDirty = true;
+        }
       }
 
       const target = S.queueCoords[i] || { x: e.x, y: e.y, z: e.z };
@@ -889,7 +903,29 @@ export const HeavenQueueGame = {
         if (e.chatT <= 0) {
           e.chat = Math.random() < 0.35 ? pick(CHAT_LINES) : '';
           e.chatT = e.chat ? rnd(3.5, 5.5) : rnd(4, 10);
+          e._tagDirty = true;
+        }
+
+        // LOD дальних ботов очереди: скрываем нечитаемые теги (>38м) и тени конечностей (>34м)
+        const dcx = e.x - camX;
+        const dcy = e.y - camY;
+        const dcz = e.z - camZ;
+        const distSq = dcx * dcx + dcy * dcy + dcz * dcz;
+
+        const showTag = distSq < 38 * 38;
+        if (e.tag) e.tag.visible = showTag;
+        if (showTag && e._tagDirty && tagRedrawBudget > 0) {
           refreshEntityTagWithHP(e);
+          e._tagDirty = false;
+          tagRedrawBudget--;
+        }
+
+        const wantShadow = distSq < 34 * 34;
+        if (e._lodShadow !== wantShadow) {
+          e._lodShadow = wantShadow;
+          const r = e.rig;
+          r.legL.castShadow = r.legR.castShadow = r.torso.castShadow =
+            r.armL.castShadow = r.armR.castShadow = r.head.castShadow = wantShadow;
         }
       } else {
         isMoving = moveLen > 0.1;
@@ -903,7 +939,9 @@ export const HeavenQueueGame = {
 
       e.rig.g.position.set(e.x, e.y, e.z);
       e.rig.g.rotation.y = e.rot;
-      e.tag.position.set(e.x, e.y + 3.35, e.z);
+      if (e.tag && e.tag.visible) {
+        e.tag.position.set(e.x, e.y + 3.35, e.z);
+      }
     }
   },
 

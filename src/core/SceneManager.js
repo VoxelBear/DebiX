@@ -121,6 +121,7 @@ export function setAtmosphericSkybox(topHex, midHex, botHex, opacity = 0) {
 
   atmoSkyMat.opacity = op;
   atmoSkyDome.visible = true;
+  updateSunHaloAtmosphereFade();
 }
 
 /**
@@ -158,6 +159,87 @@ let moonShellSignature = '';
 let customBodiesGroup = new THREE.Group();
 celestialGroup.add(customBodiesGroup);
 let customBodiesSignature = '';
+
+let sunHaloInner = null;
+let sunHaloOuter = null;
+let _sunHaloTex = null;
+let _sunHaloBaseInnerOp = 0.85;
+let _sunHaloBaseOuterOp = 0.52;
+
+function getSunHaloTexture() {
+  if (_sunHaloTex) return _sunHaloTex;
+  const size = 256;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  const cx = size * 0.5;
+  const cy = size * 0.5;
+  const r = size * 0.5;
+
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  grad.addColorStop(0.00, 'rgba(255, 255, 255, 1.00)');
+  grad.addColorStop(0.12, 'rgba(255, 252, 235, 0.92)');
+  grad.addColorStop(0.28, 'rgba(255, 244, 200, 0.52)');
+  grad.addColorStop(0.52, 'rgba(255, 232, 165, 0.18)');
+  grad.addColorStop(0.78, 'rgba(255, 220, 140, 0.04)');
+  grad.addColorStop(1.00, 'rgba(255, 210, 120, 0.00)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  for (let i = 0; i < 4; i++) {
+    ctx.rotate(Math.PI / 4);
+    const len = i % 2 === 0 ? r * 0.96 : r * 0.72;
+    const thick = i % 2 === 0 ? 11 : 7;
+    const rg = ctx.createLinearGradient(-len, 0, len, 0);
+    rg.addColorStop(0.0, 'rgba(255,255,255,0)');
+    rg.addColorStop(0.42, 'rgba(255,250,220,0.08)');
+    rg.addColorStop(0.50, 'rgba(255,255,245,0.32)');
+    rg.addColorStop(0.58, 'rgba(255,250,220,0.08)');
+    rg.addColorStop(1.0, 'rgba(255,255,255,0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(-len, -thick * 0.5, len * 2, thick);
+  }
+  ctx.restore();
+
+  _sunHaloTex = new THREE.CanvasTexture(c);
+  _sunHaloTex.minFilter = THREE.LinearFilter;
+  _sunHaloTex.magFilter = THREE.LinearFilter;
+  return _sunHaloTex;
+}
+
+function ensureSunHaloSprites() {
+  if (sunHaloInner && sunHaloOuter) return;
+  const tex = getSunHaloTexture();
+  const mkSpr = (op) => {
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      color: 0xffea79,
+      blending: THREE.AdditiveBlending,
+      transparent: true,
+      opacity: op,
+      depthWrite: false,
+      depthTest: true,
+      fog: false
+    });
+    const spr = new THREE.Sprite(mat);
+    spr.userData.noCollider = true;
+    spr.raycast = () => {};
+    celestialGroup.add(spr);
+    return spr;
+  };
+  sunHaloOuter = mkSpr(_sunHaloBaseOuterOp);
+  sunHaloInner = mkSpr(_sunHaloBaseInnerOp);
+}
+
+function updateSunHaloAtmosphereFade() {
+  if (!sunHaloInner || !sunHaloOuter) return;
+  const weatherFade = Math.max(0.12, 1.0 - _atmoSkyOpacity * 0.85);
+  sunHaloInner.material.opacity = _sunHaloBaseInnerOp * weatherFade;
+  sunHaloOuter.material.opacity = _sunHaloBaseOuterOp * weatherFade;
+}
 
 function buildCelestialShapeGeo(shape = 'sphere', size = 12) {
   const r = Math.max(0.5, Number(size) || 12);
@@ -232,17 +314,42 @@ export function syncSunAndCelestialBodies() {
     }
   }
 
+  const sunDirNorm = new THREE.Vector3(Number(ss.x) ?? 45, Number(ss.y) ?? 85, Number(ss.z) ?? 35);
+  if (sunDirNorm.lengthSq() < 0.001) sunDirNorm.set(45, 85, 35);
+  sunDirNorm.normalize();
+
   if (sunShellMesh && wantSunShell) {
     sunShellMesh.visible = true;
     if (sunShellMesh.material && sunShellMesh.material.color) {
       sunShellMesh.material.color.set(ss.shellColor || ss.color || '#ffea79');
     }
-    const dir = new THREE.Vector3(Number(ss.x) ?? 45, Number(ss.y) ?? 85, Number(ss.z) ?? 35);
-    if (dir.lengthSq() < 0.001) dir.set(45, 85, 35);
-    dir.normalize().multiplyScalar(380);
-    sunShellMesh.position.copy(dir);
+    sunShellMesh.position.copy(sunDirNorm).multiplyScalar(380);
   } else if (sunShellMesh) {
     sunShellMesh.visible = false;
+  }
+
+  const wantSunHalo = sunEnabled && ss.shellGlow !== false && ss.shellShape !== 'none';
+  if (wantSunHalo) {
+    ensureSunHaloSprites();
+    const sz = Math.max(2, Number(ss.shellSize) || 14);
+    const haloCol = ss.shellColor || ss.color || '#ffea79';
+    const intFactor = Math.max(0.4, Math.min(1.6, (Number(ss.intensity) ?? 1.25) / 1.25));
+    const haloDist = Math.max(260, 380 - sz * 1.15);
+
+    sunHaloInner.visible = true;
+    sunHaloOuter.visible = true;
+    sunHaloInner.position.copy(sunDirNorm).multiplyScalar(haloDist);
+    sunHaloOuter.position.copy(sunDirNorm).multiplyScalar(haloDist - 1.5);
+    sunHaloInner.scale.setScalar(sz * 4.4);
+    sunHaloOuter.scale.setScalar(sz * 9.8);
+    sunHaloInner.material.color.set('#ffffff').lerp(new THREE.Color(haloCol), 0.45);
+    sunHaloOuter.material.color.set(haloCol);
+    _sunHaloBaseInnerOp = Math.min(0.95, 0.78 * intFactor);
+    _sunHaloBaseOuterOp = Math.min(0.75, 0.46 * intFactor);
+    updateSunHaloAtmosphereFade();
+  } else if (sunHaloInner && sunHaloOuter) {
+    sunHaloInner.visible = false;
+    sunHaloOuter.visible = false;
   }
 
   // 3. Встроенная 3D-оболочка Луны (управляется скриптами смены суток или настройками мира)

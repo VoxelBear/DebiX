@@ -51,6 +51,8 @@ import {
   createItemStudioPedestalGrid,
   updateStudioGrid
 } from './StudioGrid.js';
+import { markFoliageDirty } from '../core/SurfaceFoliage.js';
+import { toggleFoliageBrush, hideFoliageBrushCursor, isFoliageBrushActive } from './FoliageBrushTool.js';
 
 export function toggleGridSnap(forceVal) {
   S.snapEnabled = forceVal !== undefined ? forceVal : !S.snapEnabled;
@@ -976,6 +978,7 @@ export function restoreItemStudioSubjectsToWorld() {
 }
 
 export function openItemStudio3D(ref = S.selectedRef) {
+  if (isFoliageBrushActive()) toggleFoliageBrush(false);
   ensureItemStudioStage();
   if (S.itemStudioShowMannequin === undefined) {
     S.itemStudioShowMannequin = true;
@@ -1417,6 +1420,10 @@ export function initStudioController() {
     };
   }
 
+  if ($('btnFoliageBrush')) {
+    $('btnFoliageBrush').onclick = () => toggleFoliageBrush();
+  }
+
   if ($('openScriptStudioTopBtn')) {
     $('openScriptStudioTopBtn').onclick = () => {
       import('../core/ScriptEngine.js').then(({ openScriptStudioModal }) => {
@@ -1847,6 +1854,9 @@ export function enforcePlayModeCleanVisuals() {
   if (S.itemStudioOpen) {
     closeItemStudio3D(false);
   }
+  if (S.foliageBrush?.active) S.foliageBrush.active = false;
+  hideFoliageBrushCursor();
+  $('btnFoliageBrush')?.classList.remove('active');
   setEmptyObjectsHelperVisible(false);
   clearStudioMotionHelpers();
   hideAllCharacterGripMarkers();
@@ -1867,6 +1877,9 @@ export function cleanupStudioVisualsForPlay() {
   if (S.itemStudioOpen) {
     closeItemStudio3D(false);
   }
+  if (S.foliageBrush?.active) S.foliageBrush.active = false;
+  hideFoliageBrushCursor();
+  $('btnFoliageBrush')?.classList.remove('active');
   S.pickingTargetCallback = null;
   setEmptyObjectsHelperVisible(false);
   clearStudioMotionHelpers();
@@ -2371,6 +2384,14 @@ function cloneSingleSceneBlockExact(src, customLabel = null, parentKeyOverride =
     gold: src.gold,
     customTexDataURL: src.customTexDataURL,
     matterState: src.matterState,
+    liquidTemp: src.liquidTemp || 'neutral',
+    effectSource: src.effectSource || 'none',
+    tempSourceEnabled: Boolean(src.tempSourceEnabled),
+    tempSourceTempC: src.tempSourceTempC ?? null,
+    tempSourceRadius: src.tempSourceRadius ?? null,
+    isFlammable: Boolean(src.isFlammable),
+    takesFireDamage: Boolean(src.takesFireDamage),
+    maxFireHp: src.maxFireHp ?? 100,
     bounciness: src.bounciness,
     conveyorVz: src.conveyorVz,
     conveyorVx: src.conveyorVx,
@@ -2409,6 +2430,8 @@ function cloneSingleSceneBlockExact(src, customLabel = null, parentKeyOverride =
     mediaScreenData: src.mediaScreenData ? JSON.parse(JSON.stringify(src.mediaScreenData)) : null,
     soundEmitterData: src.soundEmitterData ? JSON.parse(JSON.stringify(src.soundEmitterData)) : null,
     bbmodelData: src.bbmodelData ? JSON.parse(JSON.stringify(src.bbmodelData)) : null,
+    foliageData: src.foliageData ? JSON.parse(JSON.stringify(src.foliageData)) : null,
+    foliageDefaultSmoothApplied: Boolean(src.foliageDefaultSmoothApplied),
     label: nextLabel,
     isCustom: true
   });
@@ -2536,6 +2559,10 @@ export function duplicateSelected() {
       jumpPower: src.jumpPower,
       wander: src.wander,
       aggressive: src.aggressive,
+      effectSource: src.effectSource || 'none',
+      tempSourceEnabled: Boolean(src.tempSourceEnabled),
+      tempSourceTempC: src.tempSourceTempC ?? null,
+      tempSourceRadius: src.tempSourceRadius ?? null,
       equippedItem: src.equippedItem ? JSON.parse(JSON.stringify(src.equippedItem)) : null,
       aiModules: src.aiModules ? JSON.parse(JSON.stringify(src.aiModules)) : null
     }));
@@ -2615,6 +2642,7 @@ function removeSceneNodeByKindAndObj(kind, obj) {
         window.__debixSyncBlockDelete(removedId);
       }
     }
+    markFoliageDirty();
   } else if (kind === 'world_item') {
     if (obj.group) scene.remove(obj.group);
     if (obj.tag) scene.remove(obj.tag);

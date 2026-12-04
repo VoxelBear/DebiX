@@ -2,6 +2,7 @@
 import { S, clamp } from '../core/State.js';
 import { sfx } from '../core/AudioEngine.js';
 import { refreshEntityTagWithHP } from '../core/EntityManager.js';
+import { sampleGlobalOceanHeight } from '../core/WaterAndOcean.js';
 
 const SMART_GRID_R = 8;
 const SMART_GRID_SIDE = SMART_GRID_R * 2 + 1; // 17
@@ -739,7 +740,7 @@ export function computeSmartNpcSubgoalAStar(
   const d2 = Math.min(distTotal, 2.0);
   const pr1 = probeColumnFn(npc.x + dirX * d1, supportY, npc.z + dirZ * d1, 0.26, 2.4, climbLim, maxSafeDrop);
   const pr2 = probeColumnFn(npc.x + dirX * d2, pr1.surfaceY !== -Infinity ? pr1.surfaceY : supportY, npc.z + dirZ * d2, 0.26, 2.4, climbLim, maxSafeDrop);
-  if (!pr1.wallBlocked && !pr1.isPit && !pr1.hasHazard && !pr2.wallBlocked && !pr2.isPit && !pr2.hasHazard) {
+  if (!pr1.wallBlocked && !pr1.isPit && !pr1.hasHazard && !pr1.hasWater && !pr2.wallBlocked && !pr2.isPit && !pr2.hasHazard && !pr2.hasWater) {
     return { x: tx, z: tz };
   }
 
@@ -804,6 +805,7 @@ export function computeSmartNpcSubgoalAStar(
         let nextY = pr.surfaceY !== -Infinity ? pr.surfaceY : curY;
 
         if (pr.hasHazard) stepCost += 25.0;
+        if (pr.hasWater) stepCost += 22.0;
         if (pr.needsJumpUp) {
           if (!canJump) continue;
           stepCost += 0.35 + pr.climbH * 0.2;
@@ -1248,4 +1250,57 @@ export function decideNpcSprintIntent(npc, activeTarget, moving, tacticalState) 
   }
 
   return false;
+}
+
+/* ---------- 6. ПОИСК БЛИЖАЙШЕЙ ТВЁРДОЙ ПОВЕРХНОСТИ (БЕРЕГА) ДЛЯ NPC В ВОДЕ ---------- */
+
+function isPointSubmergedInWater(wx, surfaceY, wz) {
+  if (S.worldSettings?.oceanSettings?.enabled) {
+    if (sampleGlobalOceanHeight(wx, wz, S.time || 0) > surfaceY - 0.15) return true;
+  }
+  const blocks = S.allBlocks;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.isDisabled || b._depletedDisabled || b._evaporated || b._frozenFromLiquid) continue;
+    if (b.matterState !== 'liquid') continue;
+    if (wx >= b.x0 - 0.15 && wx <= b.x1 + 0.15 && wz >= b.z0 - 0.15 && wz <= b.z1 + 0.15) {
+      if (b.y1 > surfaceY - 0.15) return true;
+    }
+  }
+  return false;
+}
+
+export function findNearestDryShoreForNpc(npc, maxRadius = 38) {
+  if (!npc) return null;
+  const waterTopY = npc.currentLiquidBlock?.y1 ?? npc.y;
+  const blocks = S.allBlocks;
+  let best = null;
+  let bestScore = Infinity;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.isDisabled || b._depletedDisabled || b._isCarriedByPlayer) continue;
+    if (b.matterState !== 'solid') continue;
+    if (b.logicRuntime && b.logicRuntime.ghostOpen) continue;
+    if (b.components && !b.components.physics?.enabled) continue;
+    if (b.damageOnContact > 0 || b.teleportToCheckpoint) continue;
+
+    // Нужна сухая поверхность, возвышающаяся над водой, но не слишком высокая, чтобы можно было выбраться
+    const climbFromWater = b.y1 - waterTopY;
+    if (b.y1 < waterTopY - 0.25 || climbFromWater > 3.2) continue;
+
+    const pt = getClosestPointOnBlockXZ(b, npc.x, npc.z, 0.35);
+    const distXZ = Math.hypot(pt.x - npc.x, pt.z - npc.z);
+    if (distXZ > maxRadius) continue;
+
+    if (isPointSubmergedInWater(pt.x, b.y1, pt.z)) continue;
+    if (!hasHeadroomAbove(pt.x, b.y1, pt.z, b)) continue;
+
+    const score = distXZ + Math.max(0, climbFromWater) * 2.5;
+    if (score < bestScore) {
+      bestScore = score;
+      best = { x: pt.x, y: b.y1, z: pt.z, block: b, dist: distXZ };
+    }
+  }
+  return best;
 }

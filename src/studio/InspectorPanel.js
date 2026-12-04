@@ -1,8 +1,24 @@
 ﻿// src/studio/InspectorPanel.js
-import { S, $, clamp, showBanner } from '../core/State.js';
+import { S, $, clamp, showBanner, isPlayerGodModeAllowed, isPlayerGodModeActive } from '../core/State.js';
+import { setPlayerGodModePermission } from '../core/MultiplayerManager.js';
+import {
+  markFoliageDirty
+} from '../core/SurfaceFoliage.js';
+import {
+  FOLIAGE_PRESETS,
+  BUILTIN_FOLIAGE_PREFABS,
+  createDefaultFoliageData,
+  ensureFoliageData
+} from '../core/SurfaceFoliage.js';
+import {
+  isFoliageBrushActive,
+  renderFoliageBrushInspector,
+  toggleFoliageBrush,
+  ensureFoliageBrush
+} from './FoliageBrushTool.js';
 import { promptUploadBBModel, buildBBModelGroup, extractBBModelParts } from '../core/BBModelLoader.js';
 import { updateSkybox } from '../core/SceneManager.js';
-import { createBlockMaterial, setMeshFrontSprite, flipImageURLHorizontally } from '../core/TextureFactory.js';
+import { createBlockMaterial, setMeshFrontSprite, flipImageURLHorizontally, syncWorldBevelSettings, isBlockFoliageMatte } from '../core/TextureFactory.js';
 import {
   sfx,
   MUSIC_PRESETS,
@@ -72,6 +88,7 @@ import {
   rebuildPhysicsArrays,
   updateBlockOBB,
   ensureBlockComponents,
+  applyDefaultFoliageSurfaceOnce,
   syncBlockComponentsState,
   evaluateBlockMotionAtProgress,
   syncStudioMotionAndSignalHelpers
@@ -132,8 +149,9 @@ import {
   bindScriptAddonInspectorEvents,
   openScriptStudioModal
 } from '../core/ScriptEngine.js';
-import { WORLD_TEMPERATURE_PROFILES } from '../core/StatusEffects.js';
+import { WORLD_TEMPERATURE_PROFILES, getDefaultThermalSpecForTarget } from '../core/StatusEffects.js';
 import { WEATHER_PROFILES, normalizeWeatherSubstance } from '../core/WeatherAndClouds.js';
+import { OCEAN_PRESETS, ensureOceanSettings } from '../core/WaterAndOcean.js';
 
 function normalizeInspectorWindowKey(rawTitle, idx = 0) {
   const scope = !S.selectedRef ? 'world' : (S.selectedRef.kind || 'obj');
@@ -155,6 +173,22 @@ export function enhanceAllInspectorCollapsibleWindows(cont = $('inspectorContent
   // Делегированный клик и MutationObserver привязываются к #inspectorContent один раз навсегда
   if (!cont._collapsibleObserverBound) {
     cont._collapsibleObserverBound = true;
+
+    cont.addEventListener('change', e => {
+      const ref = S.selectedRef;
+      if (ref?.kind === 'char' && ref.ent && (ref.ent.isP || ref.ent.isRemotePlayer)) {
+        const pid = ref.ent.isP ? 'local' : ref.ent.peerId;
+        if (e.target.id === 'inpCharGodAllow') {
+          setPlayerGodModePermission(pid, e.target.checked);
+          sfx.click?.();
+          _renderInspectorUICore();
+        } else if (e.target.id === 'inpCharGodActive') {
+          setPlayerGodModePermission(pid, true, e.target.checked);
+          sfx.click?.();
+          _renderInspectorUICore();
+        }
+      }
+    });
 
     cont.addEventListener('click', e => {
       if (e.target.closest('button, input, select, textarea, a, label')) return;
@@ -454,6 +488,10 @@ export function syncLibraryItemIfEditing(ref = S.selectedRef) {
 function _renderInspectorUICore() {
   const cont = $('inspectorContent');
   const selectedRef = S.selectedRef;
+  if (isFoliageBrushActive()) {
+    renderFoliageBrushInspector(cont);
+    return;
+  }
 
   // 1. ВКЛАДКА «🌤️ МИР» (Проект, Импорт/Экспорт, Билд игры, Скайбокс, Гравитация и Респавн)
   if (!selectedRef) {
@@ -481,6 +519,17 @@ function _renderInspectorUICore() {
         <div class="prop-row"><label>Низ неба</label><input type="color" class="ed-color" id="wSkyBot" value="${S.worldSettings.skyBot}"></div>
         <div class="prop-row"><label>Цвет тумана</label><input type="color" class="ed-color" id="wFogCol" value="${S.worldSettings.fogColor}"></div>
         <div class="prop-row"><label>Плотн. тумана</label><input type="range" min="0" max="0.015" step="0.0005" id="wFogDens" value="${S.worldSettings.fogDensity}" style="flex:1"></div>
+        <div style="border-top:1px dashed #283147;padding-top:6px;margin-top:4px;display:flex;flex-direction:column;gap:4px">
+          <div class="prop-row">
+            <label style="flex:1;color:#69f0ae;font-weight:800" title="Визуальное скругление острых граней всех кубов, блоков и персонажей без изменения физики">✨ Скругление граней</label>
+            <input type="checkbox" id="wBevelOn" ${S.worldSettings.bevelSettings?.enabled !== false ? 'checked' : ''}>
+          </div>
+          <div class="prop-row" id="wBevelRadRow" ${S.worldSettings.bevelSettings?.enabled !== false ? '' : 'hidden'}>
+            <label>Радиус фаски</label>
+            <input type="range" min="0.01" max="0.28" step="0.01" id="wBevelRad" value="${S.worldSettings.bevelSettings?.radius ?? 0.08}" style="flex:1">
+            <span id="wBevelRadTxt" style="font-size:10px;width:40px;text-align:right">${Number(S.worldSettings.bevelSettings?.radius ?? 0.08).toFixed(2)}м</span>
+          </div>
+        </div>
 
         <div style="background:rgba(10,12,18,0.68);border:1.5px solid #161a24;border-radius:8px;padding:7px;margin-top:4px;box-shadow:inset 0 2px 6px rgba(0,0,0,0.45)">
           <div style="font:800 9.5px var(--f);color:#8fa0bd;text-transform:uppercase;letter-spacing:.05em;margin-bottom:5px">Префабы неба</div>
@@ -664,6 +713,65 @@ function _renderInspectorUICore() {
         })()}
       </div>
 
+      <div class="prop-group" style="border-color:#28a8ff">
+        <h5>🌊 Глобальный Океан</h5>
+        ${(() => {
+          const os = ensureOceanSettings();
+          return `
+            <div class="prop-row">
+              <label style="flex:1;color:#7dd3fc;font-weight:800">Океан ВКЛ</label>
+              <input type="checkbox" id="wOceanOn" ${os.enabled ? 'checked' : ''}>
+              <label style="margin-left:8px">Уровень Y</label>
+              <input type="number" step="0.5" min="-80" max="150" class="ed-inp" id="wOceanY" value="${os.levelY ?? -1.5}" style="width:68px">
+            </div>
+            <div id="wOceanFields" ${os.enabled ? '' : 'hidden'} style="display:flex;flex-direction:column;gap:5px;margin-top:4px">
+              <div class="prop-row">
+                <label>Состояние</label>
+                <select class="ed-inp" id="wOceanPreset" style="flex:1">
+                  ${Object.entries(OCEAN_PRESETS).map(([k, p]) =>
+                    `<option value="${k}" ${os.preset === k ? 'selected' : ''}>${p.label}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="prop-row">
+                <label>Амплитуда волн</label>
+                <input type="range" min="0" max="4.0" step="0.05" id="wOceanAmp" value="${os.amplitude ?? 0.42}" style="flex:1">
+                <span id="wOceanAmpTxt" style="font-size:10px;width:38px;text-align:right">${Number(os.amplitude ?? 0.42).toFixed(2)}м</span>
+              </div>
+              <div class="prop-row">
+                <label>Скор. / Частота</label>
+                <div class="vec3" style="grid-template-columns:1fr 1fr">
+                  <input type="number" step="0.1" min="0.1" max="8" class="ed-inp" id="wOceanSpd" value="${os.waveSpeed ?? 1.3}" title="Скорость волн">
+                  <input type="number" step="0.01" min="0.02" max="0.4" class="ed-inp" id="wOceanFreq" value="${os.waveScale ?? 0.11}" title="Частота волн">
+                </div>
+              </div>
+              <div class="prop-row">
+                <label>Цвет / Глубина</label>
+                <input type="color" class="ed-color" id="wOceanCol" value="${os.color || '#28a8ff'}">
+                <input type="color" class="ed-color" id="wOceanDeepCol" value="${os.deepColor || '#0c52d6'}">
+                <label style="flex:1;text-align:right">Плотн.</label>
+                <input type="range" min="0.3" max="0.98" step="0.02" id="wOceanOp" value="${os.opacity ?? 0.82}" style="width:62px">
+              </div>
+              <div class="prop-row">
+                <label>Температура</label>
+                <select class="ed-inp" id="wOceanTemp" style="flex:1">
+                  <option value="cold" ${os.liquidTemp === 'cold' ? 'selected' : ''}>❄️ Холодный океан</option>
+                  <option value="neutral" ${(!os.liquidTemp || os.liquidTemp === 'neutral') ? 'selected' : ''}>💧 Обычная вода</option>
+                  <option value="hot" ${os.liquidTemp === 'hot' ? 'selected' : ''}>🔥 Горячий / Термальный</option>
+                </select>
+              </div>
+              <div class="prop-row">
+                <label>Выталк. / Вязк.</label>
+                <div class="vec3" style="grid-template-columns:1fr 1fr">
+                  <input type="number" step="5" min="5" max="2000" class="ed-inp" id="wOceanBuoy" value="${os.buoyancy ?? 85}" title="Архимедова сила (кг)">
+                  <input type="number" step="0.5" min="0.5" max="20" class="ed-inp" id="wOceanDrag" value="${os.drag ?? 3.6}" title="Вязкость воды">
+                </div>
+              </div>
+            </div>
+          `;
+        })()}
+      </div>
+
       <div class="prop-group">
         <h5>🌍 Физика Мира, Смерть и Респавн</h5>
         <div class="prop-row">
@@ -709,6 +817,40 @@ function _renderInspectorUICore() {
           <button class="ed-btn" id="btnAllHpOn" type="button" style="flex:1;justify-content:center">❤️ HP всем: 🟢</button>
           <button class="ed-btn" id="btnAllHpOff" type="button" style="flex:1;justify-content:center">🛡️ HP всем: 🔴</button>
         </div>
+      </div>
+
+      <div class="prop-group" style="border-color:#ffd700">
+        <h5>👑 Режим Бога [F9] (Игроки)</h5>
+        <div style="font-size:10px;color:#cbd5e1;margin-bottom:4px">
+          Выбери игроков, którym разрешён Режим Бога: бессмертие, иммунитет к любому урону и полёт на <b>[V]</b> (левитация). Игрок переключает режим клавишей <b>[F9]</b>.
+        </div>
+        ${(() => {
+          const allPlayers = [];
+          if (S.player) allPlayers.push({ ent: S.player, pid: 'local', tag: 'Ты' });
+          for (const rem of Object.values(S.remotePlayers || {})) {
+            if (rem) allPlayers.push({ ent: rem, pid: rem.peerId, tag: 'Сеть' });
+          }
+          if (allPlayers.length === 0) {
+            return `<div style="font-size:10px;color:#64748b;text-align:center">Нет активных игроков</div>`;
+          }
+          return `<div style="display:flex;flex-direction:column;gap:4px">${allPlayers.map(row => {
+            const allowed = isPlayerGodModeAllowed(row.ent);
+            const active = isPlayerGodModeActive(row.ent);
+            return `
+              <div style="display:flex;align-items:center;gap:6px;background:#101420;border:1px solid ${active ? '#ffd700' : '#283147'};border-radius:7px;padding:5px 7px">
+                <span style="flex:1;font:800 10.5px var(--f);color:${active ? '#ffe066' : '#e2e8f0'};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                  ${active ? '👑 ' : '👤 '}${row.ent.name || 'Игрок'} <span style="font-size:9px;color:#56f0ff">(${row.tag})</span>
+                </span>
+                <label style="display:flex;align-items:center;gap:3px;font:700 9.5px var(--f);color:#cbd5e1;cursor:pointer" title="Разрешить игроку включать Режим Бога на F9">
+                  <input type="checkbox" data-god-allow="${row.pid}" ${allowed ? 'checked' : ''}> [F9]
+                </label>
+                <button class="ed-btn ${active ? 'active' : ''}" data-god-toggle="${row.pid}" type="button" ${allowed ? '' : 'disabled'} style="padding:2px 6px;font-size:9.5px;border-color:#ffd700" title="Включить или выключить Режим Бога игроку прямо сейчас">
+                  ${active ? '⚡ ВКЛ' : 'ВЫКЛ'}
+                </button>
+              </div>
+            `;
+          }).join('')}</div>`;
+        })()}
       </div>
 
       <div class="prop-group" style="border-color:#ff6b6b">
@@ -818,6 +960,24 @@ function _renderInspectorUICore() {
     };
     ['wSkyTop', 'wSkyMid', 'wSkyBot', 'wFogCol', 'wFogDens'].forEach(id => $(id).oninput = applySky);
 
+    const applyBevel = () => {
+      if (!S.worldSettings.bevelSettings) {
+        S.worldSettings.bevelSettings = { enabled: true, radius: 0.08, charScale: 0.42 };
+      }
+      const bs = S.worldSettings.bevelSettings;
+      if ($('wBevelOn')) {
+        bs.enabled = $('wBevelOn').checked;
+        if ($('wBevelRadRow')) $('wBevelRadRow').hidden = !bs.enabled;
+      }
+      if ($('wBevelRad')) {
+        bs.radius = clamp(+$('wBevelRad').value || 0.08, 0.01, 0.28);
+        if ($('wBevelRadTxt')) $('wBevelRadTxt').textContent = `${bs.radius.toFixed(2)}м`;
+      }
+      syncWorldBevelSettings();
+    };
+    if ($('wBevelOn')) $('wBevelOn').onchange = applyBevel;
+    if ($('wBevelRad')) $('wBevelRad').oninput = applyBevel;
+
     cont.querySelectorAll('[data-sky]').forEach(btn => {
       btn.onclick = () => {
         pushUndoState('Смена пресета неба');
@@ -886,6 +1046,25 @@ function _renderInspectorUICore() {
       updateShopUI();
       showBanner('🛡️ Здоровье и урон: 🔴 (бессмертие)!', '#56f0ff');
     };
+
+    cont.querySelectorAll('[data-god-allow]').forEach(chk => {
+      chk.onchange = e => {
+        const pid = chk.dataset.godAllow;
+        setPlayerGodModePermission(pid, e.target.checked);
+        sfx.click?.();
+        _renderInspectorUICore();
+      };
+    });
+    cont.querySelectorAll('[data-god-toggle]').forEach(btn => {
+      btn.onclick = () => {
+        const pid = btn.dataset.godToggle;
+        const targetEnt = pid === 'local' ? S.player : S.remotePlayers?.[pid];
+        if (!targetEnt || !isPlayerGodModeAllowed(targetEnt)) return;
+        setPlayerGodModePermission(pid, true, !targetEnt.godModeActive);
+        sfx.coil?.();
+        _renderInspectorUICore();
+      };
+    });
 
     // Обработчики глобального светила и небесных тел
     const applySunSettings = () => {
@@ -983,6 +1162,50 @@ function _renderInspectorUICore() {
     if ($('wWeatherInt')) $('wWeatherInt').oninput = () => syncWeatherInputs(false);
     ['wWeatherTempShift', 'wWeatherAccum', 'wWeatherGrowLiq'].forEach(id => {
       if ($(id)) $(id).onchange = () => syncWeatherInputs(false);
+    });
+
+    const syncOceanInputs = (rerender = false) => {
+      const os = ensureOceanSettings();
+      if ($('wOceanOn')) {
+        os.enabled = $('wOceanOn').checked;
+        if ($('wOceanFields')) $('wOceanFields').hidden = !os.enabled;
+      }
+      if ($('wOceanY')) os.levelY = clamp(+$('wOceanY').value || 0, -80, 150);
+      if ($('wOceanAmp')) {
+        os.amplitude = clamp(+$('wOceanAmp').value || 0, 0, 4.0);
+        if ($('wOceanAmpTxt')) $('wOceanAmpTxt').textContent = `${os.amplitude.toFixed(2)}м`;
+      }
+      if ($('wOceanSpd')) os.waveSpeed = clamp(+$('wOceanSpd').value || 1.3, 0.1, 8.0);
+      if ($('wOceanFreq')) os.waveScale = clamp(+$('wOceanFreq').value || 0.11, 0.02, 0.4);
+      if ($('wOceanCol')) os.color = $('wOceanCol').value;
+      if ($('wOceanDeepCol')) os.deepColor = $('wOceanDeepCol').value;
+      if ($('wOceanOp')) os.opacity = clamp(+$('wOceanOp').value || 0.82, 0.3, 0.98);
+      if ($('wOceanTemp')) os.liquidTemp = $('wOceanTemp').value;
+      if ($('wOceanBuoy')) os.buoyancy = clamp(+$('wOceanBuoy').value || 85, 5, 2000);
+      if ($('wOceanDrag')) os.drag = clamp(+$('wOceanDrag').value || 3.6, 0.5, 20);
+      if (window.__debixSyncWorldSettings) window.__debixSyncWorldSettings(false);
+      if (rerender) _renderInspectorUICore();
+    };
+    if ($('wOceanOn')) $('wOceanOn').onchange = () => syncOceanInputs(false);
+    if ($('wOceanPreset')) {
+      $('wOceanPreset').onchange = e => {
+        const os = ensureOceanSettings();
+        os.preset = e.target.value;
+        const p = OCEAN_PRESETS[os.preset];
+        if (p) {
+          os.amplitude = p.amplitude;
+          os.waveSpeed = p.waveSpeed;
+          os.waveScale = p.waveScale;
+        }
+        if (window.__debixSyncWorldSettings) window.__debixSyncWorldSettings(false);
+        _renderInspectorUICore();
+      };
+    }
+    ['wOceanY', 'wOceanAmp', 'wOceanSpd', 'wOceanFreq', 'wOceanCol', 'wOceanDeepCol', 'wOceanOp', 'wOceanTemp', 'wOceanBuoy', 'wOceanDrag'].forEach(id => {
+      if ($(id)) {
+        $(id).oninput = () => syncOceanInputs(false);
+        $(id).onchange = () => syncOceanInputs(false);
+      }
     });
 
     const bindCbUpdate = (sel, fn) => {
@@ -1495,6 +1718,24 @@ function _renderInspectorUICore() {
             <label style="flex:1;text-align:right">Урон от огня</label>
             <input type="checkbox" id="inpItmFireDmg" ${item.takesFireDamage ? 'checked' : ''}>
           </div>
+          ${(() => {
+            const defTh = getDefaultThermalSpecForTarget(worldEntry);
+            const tVal = item.tempSourceTempC ?? '';
+            const rVal = item.tempSourceRadius ?? '';
+            return `
+              <div class="prop-row">
+                <label style="flex:1;color:#7dd3fc" title="Включить предмет как источник температуры">🌡️ Источник темп.</label>
+                <input type="checkbox" id="inpItmTempSrcOn" ${item.tempSourceEnabled ? 'checked' : ''}>
+              </div>
+              <div class="prop-row" id="rowItmTempSrc" ${(item.tempSourceEnabled || defTh.enabled) ? '' : 'hidden'}>
+                <label title="Макс. температура в центре (°C) / Радиус действия (м)">Центр °C / Рад.(м)</label>
+                <div class="vec3" style="grid-template-columns:1fr 1fr">
+                  <input type="number" step="5" min="-270" max="270" class="ed-inp" id="inpItmTempC" placeholder="${defTh.tempC}°C" value="${tVal}">
+                  <input type="number" step="1" min="1" max="80" class="ed-inp" id="inpItmTempR" placeholder="${defTh.radius}м" value="${rVal}">
+                </div>
+              </div>
+            `;
+          })()}
         </div>
         <div style="margin-top:4px;padding-top:6px;border-top:1px dashed #283147;display:flex;flex-direction:column;gap:5px">
           <div style="font:800 9.5px var(--f);color:#94a3b8;text-transform:uppercase">Свечение и частицы предмета:</div>
@@ -2033,6 +2274,22 @@ function _renderInspectorUICore() {
         item.takesFireDamage = $('inpItmFireDmg').checked;
         worldEntry.takesFireDamage = item.takesFireDamage;
       }
+      if ($('inpItmTempSrcOn')) {
+        item.tempSourceEnabled = $('inpItmTempSrcOn').checked;
+        worldEntry.tempSourceEnabled = item.tempSourceEnabled;
+        const defTh = getDefaultThermalSpecForTarget(worldEntry);
+        if ($('rowItmTempSrc')) $('rowItmTempSrc').hidden = !(item.tempSourceEnabled || defTh.enabled);
+      }
+      if ($('inpItmTempC')) {
+        const raw = $('inpItmTempC').value.trim();
+        item.tempSourceTempC = raw === '' ? null : clamp(Number(raw) || 0, -270, 270);
+        worldEntry.tempSourceTempC = item.tempSourceTempC;
+      }
+      if ($('inpItmTempR')) {
+        const raw = $('inpItmTempR').value.trim();
+        item.tempSourceRadius = raw === '' ? null : clamp(Number(raw) || 8, 1, 80);
+        worldEntry.tempSourceRadius = item.tempSourceRadius;
+      }
 
       item.lightData.realLight = $('inpItmRealLgt').checked;
       item.lightData.pseudoLight = $('inpItmPseudoLgt').checked;
@@ -2069,7 +2326,7 @@ function _renderInspectorUICore() {
       'inpItmHeal', 'inpItmBfSpd', 'inpItmBfJmp', 'inpItmBfDmg', 'inpItmBfScl',
       'inpItmInfDur', 'inpItmDropHit', 'inpItmDur', 'inpItmMaxDur', 'inpItmDurCost',
       'inpItmDecay', 'inpItmFallMult',       'inpEqArmor', 'inpEqHp', 'inpEqDmg', 'inpEqInv',
-      'inpItmEffSrc', 'inpItmFlammable', 'inpItmFireDmg',
+      'inpItmEffSrc', 'inpItmFlammable', 'inpItmFireDmg', 'inpItmTempSrcOn', 'inpItmTempC', 'inpItmTempR',
       'inpItmRealLgt', 'inpItmPseudoLgt', 'inpItmLgtCol', 'inpItmLgtInt', 'inpItmLgtDist',
       'inpItmEmitAll', 'inpItmEmitPreset', 'inpItmEmitCol', 'inpItmEmitRate', 'inpItmEmitSize'
     ].forEach(id => {
@@ -2679,6 +2936,7 @@ function _renderInspectorUICore() {
     const sed = comps.soundEmitter?.enabled
       ? (box.soundEmitterData || (box.soundEmitterData = createDefaultSoundEmitterData()))
       : null;
+    const fd = comps.foliage?.enabled ? ensureFoliageData(box) : null;
     const availableScreens = S.allBlocks.filter(b => b && b !== box && b.components?.mediaScreen?.enabled);
 
     if (!Array.isArray(md.waypoints) || md.waypoints.length === 0) {
@@ -2726,6 +2984,7 @@ function _renderInspectorUICore() {
       { key: 'sound', icon: '🔊', title: '3D Звук и Импакт', desc: 'Привязка встроенного или своего звука к активации объекта или 3D-зоне вокруг него' },
       { key: 'mediaScreen', icon: '📺', title: 'Видео-Экран (Поверхность)', desc: 'Воспроизведение видеофайлов и YouTube с авто-скейлом под размер поверхности и выводом звука на колонки' },
       { key: 'soundEmitter', icon: '📻', title: '3D-Колонка (Пространственный звук)', desc: 'Свой звук (файл / YouTube / URL) или привязка к Видео-Экрану (неограниченное число колонок)' },
+      { key: 'foliage', icon: '🌿', title: 'Покрытие поверхности (Трава / Ворс)', desc: 'Кучные ворсинки с округлёнными углами, шум, примесь цветов/кустов/.bbmodel, проминание и огибание объектов' },
       { key: 'script', icon: '🧩', title: 'Скрипт-Аддон (DebiX Script)', desc: 'Кастомный код на JS: физика, магниты, логика и свои ползунки params' }
     ];
 
@@ -3129,6 +3388,24 @@ function _renderInspectorUICore() {
                 <label>Запас прочн. (огонь)</label>
                 <input type="number" step="10" min="10" max="5000" class="ed-inp" id="inpBlkFireHp" value="${box.maxFireHp ?? 100}">
               </div>
+              ${(() => {
+                const defTh = getDefaultThermalSpecForTarget(box);
+                const tVal = box.tempSourceTempC ?? '';
+                const rVal = box.tempSourceRadius ?? '';
+                return `
+                  <div class="prop-row" style="border-top:1px dashed #283147;padding-top:4px;margin-top:2px">
+                    <label style="flex:1;color:#7dd3fc" title="Включить блок как источник тепла/холода (или переопределить авто-температуру)">🌡️ Источник температуры</label>
+                    <input type="checkbox" id="inpBlkTempSrcOn" ${box.tempSourceEnabled ? 'checked' : ''}>
+                  </div>
+                  <div class="prop-row" id="rowBlkTempSrc" ${(box.tempSourceEnabled || defTh.enabled) ? '' : 'hidden'}>
+                    <label title="Макс. температура в центре (°C, -270..270) и радиус действия (м)">Центр °C / Рад.(м)</label>
+                    <div class="vec3" style="grid-template-columns:1fr 1fr">
+                      <input type="number" step="5" min="-270" max="270" class="ed-inp" id="inpBlkTempC" placeholder="${defTh.tempC}°C" value="${tVal}">
+                      <input type="number" step="1" min="1" max="80" class="ed-inp" id="inpBlkTempR" placeholder="${defTh.radius}м" value="${rVal}">
+                    </div>
+                  </div>
+                `;
+              })()}
             </div>
           </div>
         </div>
@@ -4064,6 +4341,183 @@ function _renderInspectorUICore() {
         </div>
       ` : ''}
 
+      <!-- 10.7. КОМПОНЕНТ: 🌿 ПОКРЫТИЕ ПОВЕРХНОСТИ (ТРАВА / ВОРС / ПРЕФАБЫ) -->
+      ${comps.foliage?.enabled && fd ? `
+        <div class="ecs-comp-card" style="border-color:#4ade80">
+          <div class="ecs-comp-head" data-comp-toggle="foliage">
+            <div class="ecs-comp-title">
+              <span class="ecs-arrow">${comps.foliage.collapsed ? '▶' : '▼'}</span>
+              <span>🌿 Покрытие поверхности (Трава / Ворс)</span>
+            </div>
+            <div class="ecs-comp-actions">
+              <button class="ecs-comp-del" data-comp-remove="foliage" type="button" title="Удалить покрытие поверхности">🗑️</button>
+            </div>
+          </div>
+          <div class="ecs-comp-body" ${comps.foliage.collapsed ? 'hidden' : ''}>
+
+            <div style="display:flex;gap:4px;margin-bottom:3px">
+              <button class="ed-btn apply-oneclick" id="btnFolOpenBrush" type="button" style="flex:1;justify-content:center;font-size:10px">
+                🖌️ Подкрасить кистью
+              </button>
+              ${(fd.paintedStamps || []).length > 0 ? `
+                <button class="ed-btn danger" id="btnFolClearStamps" type="button" style="font-size:10px" title="Стереть все мазки кисти на этом объекте">
+                  🧽 Мазки (${fd.paintedStamps.length})
+                </button>
+              ` : ''}
+            </div>
+
+            <div class="prop-row">
+              <label style="flex:1">Покрыть грани авто</label>
+              <input type="checkbox" id="inpFolCover" ${fd.coverSurface ? 'checked' : ''}>
+              <select class="ed-inp" id="inpFolFaces" style="width:128px;margin-left:6px" ${fd.coverSurface ? '' : 'disabled'}>
+                <option value="top" ${fd.faces === 'top' ? 'selected' : ''}>⬆️ Только верх</option>
+                <option value="top_sides" ${fd.faces === 'top_sides' ? 'selected' : ''}>🧱 Верх + Бока</option>
+                <option value="all" ${fd.faces === 'all' ? 'selected' : ''}>🧊 Все 6 граней</option>
+              </select>
+            </div>
+
+            <div class="prop-row">
+              <label style="flex:1;color:#69f0ae;font-weight:800" title="Трава/ворс автоматически берёт цвет поверхности блока, на котором растёт">🎨 Цвет как у поверхности</label>
+              <input type="checkbox" id="inpFolMatchCol" ${fd.matchSurfaceColor ? 'checked' : ''}>
+            </div>
+            <div class="prop-row" id="rowFolManualCols" ${fd.matchSurfaceColor ? 'style="opacity:0.42;pointer-events:none"' : ''}>
+              <label>Цвета (Корень/Верх)</label>
+              <input type="color" class="ed-color" id="inpFolColBase" value="${fd.colorBase || '#188c4f'}">
+              <input type="color" class="ed-color" id="inpFolColTip" value="${fd.colorTip || '#53e37c'}">
+            </div>
+
+            <div class="prop-row">
+              <label>Плотн. / Кучн. / Разбр.</label>
+              <div class="vec3">
+                <input type="number" step="2" min="1" max="90" class="ed-inp" id="inpFolDens" value="${fd.density}" title="Плотность пучков на м²">
+                <input type="number" step="1" min="1" max="6" class="ed-inp" id="inpFolClump" value="${fd.clumpSize}" title="Ворсинок в пучке (1..6)">
+                <input type="number" step="0.02" min="0.02" max="0.6" class="ed-inp" id="inpFolSpread" value="${fd.clumpSpread}" title="Разброс внутри пучка (м)">
+              </div>
+            </div>
+
+            <div class="prop-row">
+              <label>Ширина / Высота (м)</label>
+              <div class="vec3" style="grid-template-columns:1fr 1fr">
+                <input type="number" step="0.01" min="0.015" max="0.6" class="ed-inp" id="inpFolW" value="${fd.bladeWidth}">
+                <input type="number" step="0.04" min="0.04" max="3.0" class="ed-inp" id="inpFolH" value="${fd.bladeHeight}">
+              </div>
+            </div>
+
+            <div class="prop-row">
+              <label title="0% — острый прямоугольник, 65% — скруглённые верхние углы, 100% — мягкая капсула">Округл. углов</label>
+              <input type="range" min="0" max="1" step="0.05" id="inpFolRound" value="${fd.cornerRoundness ?? 0.65}" style="flex:1">
+              <span id="txtFolRound" style="font-size:10px;width:36px;text-align:right">${Math.round((fd.cornerRoundness ?? 0.65) * 100)}%</span>
+            </div>
+            <div class="prop-row">
+              <label title="0% — прямоугольный ворс/ковёр, 78% — сужающийся лист травы с мягкой вершиной">Сужение листа</label>
+              <input type="range" min="0" max="0.95" step="0.05" id="inpFolTaper" value="${fd.tipTaper ?? 0.78}" style="flex:1">
+              <span id="txtFolTaper" style="font-size:10px;width:36px;text-align:right">${Math.round((fd.tipTaper ?? 0.78) * 100)}%</span>
+            </div>
+            <div class="prop-row">
+              <label title="Подмешивать оттенок поверхности блока к корням, чтобы трава естественно врастала в мир">Слияние с блоком</label>
+              <input type="range" min="0" max="1" step="0.05" id="inpFolGBlend" value="${fd.groundBlend ?? 0.22}" style="flex:1">
+              <span id="txtFolGBlend" style="font-size:10px;width:36px;text-align:right">${Math.round((fd.groundBlend ?? 0.22) * 100)}%</span>
+            </div>
+
+            <div style="border-top:1px dashed #283147;padding-top:5px;margin-top:3px;display:flex;flex-direction:column;gap:4px">
+              <div class="prop-row">
+                <label style="flex:1;color:#7dd3fc;font-weight:800">🎲 Шум уникальности</label>
+                <input type="checkbox" id="inpFolNoiseOn" ${fd.noiseEnabled !== false ? 'checked' : ''}>
+                <label style="margin-left:8px" title="Масштаб волн шума">Масшт.</label>
+                <input type="number" step="0.05" min="0.05" max="3" class="ed-inp" id="inpFolNScale" value="${fd.noiseScale ?? 0.45}" style="width:54px">
+              </div>
+              <div id="folNoiseRows" ${fd.noiseEnabled !== false ? '' : 'hidden'} style="display:flex;flex-direction:column;gap:4px">
+                <div class="prop-row">
+                  <label>Выс. / Шир. / Накл.</label>
+                  <div class="vec3">
+                    <input type="number" step="0.05" min="0" max="0.88" class="ed-inp" id="inpFolHNoise" value="${fd.heightNoise ?? 0.44}" title="Шум высоты">
+                    <input type="number" step="0.05" min="0" max="0.75" class="ed-inp" id="inpFolWNoise" value="${fd.widthNoise ?? 0.25}" title="Шум ширины">
+                    <input type="number" step="0.05" min="0" max="1.0" class="ed-inp" id="inpFolTNoise" value="${fd.tiltNoise ?? 0.36}" title="Шум наклона">
+                  </div>
+                </div>
+                <div class="prop-row">
+                  <label>Шум цвета / Seed</label>
+                  <div class="vec3" style="grid-template-columns:1fr 1fr">
+                    <input type="number" step="0.05" min="0" max="0.65" class="ed-inp" id="inpFolCNoise" value="${fd.colorNoise ?? 0.18}" title="Разнообразие оттенков">
+                    <input type="number" step="1" class="ed-inp" id="inpFolSeed" value="${fd.seed ?? 1337}" title="Зерно генерации">
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div style="border-top:1px dashed #283147;padding-top:5px;margin-top:3px;display:flex;flex-direction:column;gap:4px">
+              <div class="prop-row">
+                <label>Ветер / Проминание</label>
+                <div class="vec3" style="grid-template-columns:1fr 1fr">
+                  <input type="number" step="0.1" min="0" max="2.5" class="ed-inp" id="inpFolWind" value="${fd.windStrength ?? 0.55}" title="Сила ветра (0 = ковёр/ворс)">
+                  <input type="number" step="0.1" min="0" max="1.8" class="ed-inp" id="inpFolFlex" value="${fd.bendFlex ?? 0.9}" title="Проминание под игроком, NPC и физ. блоками">
+                </div>
+              </div>
+              <div class="prop-row">
+                <label style="flex:1" title="Обрезать ворс под пересекающими объектами и огибать их по контуру">🛡️ Огибать блоки</label>
+                <input type="checkbox" id="inpFolAvoid" ${fd.avoidObstacles !== false ? 'checked' : ''}>
+                <label style="margin-left:8px">Каёмка(м)</label>
+                <input type="number" step="0.05" min="0.08" max="1.2" class="ed-inp" id="inpFolMargin" value="${fd.avoidMargin ?? 0.34}" style="width:54px">
+              </div>
+              <div class="prop-row">
+                <label title="Трава/ворс ниже этой высоты не проминается под игроком (экономит CPU/GPU; 0 = проминать любую высоту)">Мин. выс. пром.</label>
+                <input type="range" min="0" max="1.0" step="0.02" id="inpFolMinCrushH" value="${fd.minCrushHeight ?? 0.28}" style="flex:1">
+                <span id="txtFolMinCrushH" style="font-size:10px;width:40px;text-align:right">${Number(fd.minCrushHeight ?? 0.28).toFixed(2)}м</span>
+              </div>
+            </div>
+
+            <div style="border-top:1px dashed #283147;padding-top:5px;margin-top:3px;display:flex;flex-direction:column;gap:4px">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span style="font:800 9.5px var(--f);color:#ffce3a;text-transform:uppercase">🌸 Примесь растений (${(fd.mixPrefabs || []).length})</span>
+                <button class="ed-btn apply-oneclick" id="btnFolAddMix" type="button" style="padding:2px 7px;font-size:10px">➕ Добавить</button>
+              </div>
+              ${(fd.mixPrefabs || []).length > 0 ? `
+                <div class="prop-row">
+                  <label title="Общий множитель частоты всех грибов, цветов и кустов на этом объекте">Частота примесей</label>
+                  <input type="range" min="0" max="3.0" step="0.05" id="inpFolPfFreq" value="${fd.prefabFreqMult ?? 1.0}" style="flex:1">
+                  <span id="txtFolPfFreq" style="font-size:10px;width:40px;text-align:right">${Math.round((fd.prefabFreqMult ?? 1.0) * 100)}%</span>
+                </div>
+              ` : ''}
+              ${(fd.mixPrefabs || []).map((pf, pIdx) => {
+                const rateVal = pf.ratePer100 !== undefined ? Number(pf.ratePer100) : Number(((pf.chance ?? 0.04) * 60).toFixed(1));
+                return `
+                <div style="background:#101420;border:1px solid #252f48;border-radius:6px;padding:5px;display:flex;flex-direction:column;gap:4px">
+                  <div style="display:flex;align-items:center;gap:4px">
+                    <select class="ed-inp" data-fol-mtype="${pIdx}" style="flex:1;padding:2px 4px;font-size:10px">
+                      ${BUILTIN_FOLIAGE_PREFABS.map(d => `<option value="${d.type}" ${pf.type === d.type ? 'selected' : ''}>${d.label}</option>`).join('')}
+                      ${(S.customModelsLibrary || []).map(m => `<option value="bbm:${m.id}" ${pf.type === 'bbmodel' && pf.bbmodelId === m.id ? 'selected' : ''}>📦 ${m.name}</option>`).join('')}
+                    </select>
+                    <input type="color" class="ed-color" data-fol-mc1="${pIdx}" value="${pf.color || '#ffe066'}" title="Основной цвет">
+                    <input type="color" class="ed-color" data-fol-mc2="${pIdx}" value="${pf.color2 || '#239453'}" title="Цвет основы/стебля">
+                    <button class="ed-btn danger" data-fol-mdel="${pIdx}" type="button" style="padding:1px 5px;font-size:10px">✕</button>
+                  </div>
+                  <div class="prop-row">
+                    <label title="Среднее количество штук на 100 м² поверхности (не зависит от густоты травы)">Шт./100м²</label>
+                    <input type="range" min="0.2" max="40" step="0.2" data-fol-mrate-rng="${pIdx}" value="${clamp(rateVal, 0.2, 40)}" style="flex:1">
+                    <input type="number" step="0.5" min="0" max="120" class="ed-inp" data-fol-mrate="${pIdx}" value="${rateVal}" style="width:48px">
+                  </div>
+                  <div class="prop-row">
+                    <label>Масштаб</label>
+                    <input type="range" min="0.2" max="3.0" step="0.1" data-fol-msc-rng="${pIdx}" value="${pf.scale ?? 1.0}" style="flex:1">
+                    <input type="number" step="0.1" min="0.2" max="3.5" class="ed-inp" data-fol-msc="${pIdx}" value="${pf.scale ?? 1.0}" style="width:48px">
+                  </div>
+                </div>
+              `;
+              }).join('')}
+            </div>
+
+            <div style="background:rgba(10,12,18,0.72);border:1.5px solid #243044;border-radius:8px;padding:7px;margin-top:8px;box-shadow:inset 0 2px 6px rgba(0,0,0,0.45)">
+              <div style="font:800 9.5px var(--f);color:#8fa0bd;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px">✨ Префабы покрытия</div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px">
+                ${Object.entries(FOLIAGE_PRESETS).map(([pk, pv]) =>
+                  `<button class="ed-btn" data-fol-preset="${pk}" type="button" style="justify-content:center;font-size:9.5px;padding:4px 5px">${pv.label}</button>`
+                ).join('')}
+              </div>
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
       <!-- 11. КОМПОНЕНТ: 🧩 СКРИПТ-АДДОН -->
       ${comps.script?.enabled ? renderScriptAddonInspectorCardHTML(
         box.scriptData || (box.scriptData = createDefaultScriptData('block')),
@@ -4124,6 +4578,10 @@ function _renderInspectorUICore() {
           if (!box.scriptData) box.scriptData = createDefaultScriptData('block');
           box.scriptData.enabled = true;
           comps.script.enabled = true;
+        } else if (key === 'foliage') {
+          if (!box.foliageData) box.foliageData = createDefaultFoliageData('grass');
+          applyDefaultFoliageSurfaceOnce(box);
+          markFoliageDirty();
         }
 
         sfx.jump();
@@ -4170,6 +4628,8 @@ function _renderInspectorUICore() {
           syncBlockMediaVisuals(box);
         } else if (key === 'soundEmitter') {
           syncBlockMediaVisuals(box);
+        } else if (key === 'foliage') {
+          markFoliageDirty();
         }
 
         sfx.oof();
@@ -4355,6 +4815,9 @@ function _renderInspectorUICore() {
           box.m.material.color.set(box.colorHex);
         }
         syncBlockLightVisuals(box);
+        if (box.components?.foliage?.enabled && (box.foliageData?.matchSurfaceColor || (box.foliageData?.groundBlend || 0) > 0.01)) {
+          markFoliageDirty();
+        }
       };
     }
     if ($('inpBlkSurface')) {
@@ -4612,6 +5075,32 @@ function _renderInspectorUICore() {
         const v = Math.max(10, +e.target.value || 100);
         box.maxFireHp = v;
         box.fireHp = v;
+      };
+    }
+    const syncBlkTempRow = () => {
+      const defTh = getDefaultThermalSpecForTarget(box);
+      if ($('rowBlkTempSrc')) $('rowBlkTempSrc').hidden = !(box.tempSourceEnabled || defTh.enabled);
+      if ($('inpBlkTempC')) $('inpBlkTempC').placeholder = `${defTh.tempC}°C`;
+      if ($('inpBlkTempR')) $('inpBlkTempR').placeholder = `${defTh.radius}м`;
+    };
+    if ($('inpLiqTemp')) $('inpLiqTemp').onchange = e => { box.liquidTemp = e.target.value; syncBlkTempRow(); };
+    if ($('inpBlkEffSrc')) $('inpBlkEffSrc').onchange = e => { box.effectSource = e.target.value; syncBlkTempRow(); };
+    if ($('inpBlkTempSrcOn')) {
+      $('inpBlkTempSrcOn').onchange = e => {
+        box.tempSourceEnabled = e.target.checked;
+        syncBlkTempRow();
+      };
+    }
+    if ($('inpBlkTempC')) {
+      $('inpBlkTempC').oninput = e => {
+        const raw = e.target.value.trim();
+        box.tempSourceTempC = raw === '' ? null : clamp(Number(raw) || 0, -270, 270);
+      };
+    }
+    if ($('inpBlkTempR')) {
+      $('inpBlkTempR').oninput = e => {
+        const raw = e.target.value.trim();
+        box.tempSourceRadius = raw === '' ? null : clamp(Number(raw) || 10, 1, 80);
       };
     }
 
@@ -5461,6 +5950,214 @@ function _renderInspectorUICore() {
       }
     }
 
+    if (comps.foliage?.enabled && fd) {
+      const syncFol = (rerender = false) => {
+        if ($('inpFolCover')) {
+          const wasMatte = isBlockFoliageMatte(box);
+          fd.coverSurface = $('inpFolCover').checked;
+          if ($('inpFolFaces')) $('inpFolFaces').disabled = !fd.coverSurface;
+          if (wasMatte !== isBlockFoliageMatte(box)) syncBlockComponentsState(box);
+        }
+        if ($('inpFolFaces')) fd.faces = $('inpFolFaces').value;
+        if ($('inpFolColBase')) fd.colorBase = $('inpFolColBase').value;
+        if ($('inpFolColTip')) fd.colorTip = $('inpFolColTip').value;
+        if ($('inpFolDens')) fd.density = clamp(+$('inpFolDens').value || 18, 1, 90);
+        if ($('inpFolClump')) fd.clumpSize = clamp(Math.round(+$('inpFolClump').value || 3), 1, 6);
+        if ($('inpFolSpread')) fd.clumpSpread = clamp(+$('inpFolSpread').value || 0.14, 0.02, 0.6);
+        if ($('inpFolW')) fd.bladeWidth = clamp(+$('inpFolW').value || 0.085, 0.015, 0.6);
+        if ($('inpFolH')) fd.bladeHeight = clamp(+$('inpFolH').value || 0.44, 0.04, 3.0);
+        if ($('inpFolRound')) {
+          fd.cornerRoundness = clamp(+$('inpFolRound').value || 0, 0, 1);
+          if ($('txtFolRound')) $('txtFolRound').textContent = `${Math.round(fd.cornerRoundness * 100)}%`;
+        }
+        if ($('inpFolTaper')) {
+          fd.tipTaper = clamp(+$('inpFolTaper').value || 0, 0, 0.99);
+          if ($('txtFolTaper')) $('txtFolTaper').textContent = `${Math.round(fd.tipTaper * 100)}%`;
+        }
+        if ($('inpFolGBlend')) {
+          fd.groundBlend = clamp(+$('inpFolGBlend').value || 0, 0, 1);
+          if ($('txtFolGBlend')) $('txtFolGBlend').textContent = `${Math.round(fd.groundBlend * 100)}%`;
+        }
+        if ($('inpFolPfFreq')) {
+          fd.prefabFreqMult = clamp(+$('inpFolPfFreq').value, 0, 5.0);
+          if ($('txtFolPfFreq')) $('txtFolPfFreq').textContent = `${Math.round(fd.prefabFreqMult * 100)}%`;
+        }
+        if ($('inpFolMatchCol')) {
+          fd.matchSurfaceColor = $('inpFolMatchCol').checked;
+          const rmc = $('rowFolManualCols');
+          if (rmc) {
+            rmc.style.opacity = fd.matchSurfaceColor ? '0.42' : '';
+            rmc.style.pointerEvents = fd.matchSurfaceColor ? 'none' : '';
+          }
+        }
+        if ($('inpFolNoiseOn')) {
+          fd.noiseEnabled = $('inpFolNoiseOn').checked;
+          if ($('folNoiseRows')) $('folNoiseRows').hidden = !fd.noiseEnabled;
+        }
+        if ($('inpFolNScale')) fd.noiseScale = clamp(+$('inpFolNScale').value || 0.45, 0.05, 3.0);
+        if ($('inpFolHNoise')) fd.heightNoise = clamp(+$('inpFolHNoise').value || 0, 0, 0.88);
+        if ($('inpFolWNoise')) fd.widthNoise = clamp(+$('inpFolWNoise').value || 0, 0, 0.75);
+        if ($('inpFolTNoise')) fd.tiltNoise = clamp(+$('inpFolTNoise').value || 0, 0, 1.0);
+        if ($('inpFolCNoise')) fd.colorNoise = clamp(+$('inpFolCNoise').value || 0, 0, 0.65);
+        if ($('inpFolSeed')) fd.seed = Math.round(+$('inpFolSeed').value || 1337);
+        if ($('inpFolWind')) fd.windStrength = clamp(+$('inpFolWind').value || 0, 0, 2.5);
+        if ($('inpFolFlex')) fd.bendFlex = clamp(+$('inpFolFlex').value || 0, 0, 1.8);
+        if ($('inpFolAvoid')) fd.avoidObstacles = $('inpFolAvoid').checked;
+        if ($('inpFolMargin')) fd.avoidMargin = clamp(+$('inpFolMargin').value || 0.34, 0.08, 1.2);
+        if ($('inpFolMinCrushH')) {
+          fd.minCrushHeight = clamp(+$('inpFolMinCrushH').value || 0, 0, 2.0);
+          if ($('txtFolMinCrushH')) $('txtFolMinCrushH').textContent = `${fd.minCrushHeight.toFixed(2)}м`;
+        }
+        markFoliageDirty();
+        if (rerender) _renderInspectorUICore();
+      };
+
+      [
+        'inpFolCover', 'inpFolFaces', 'inpFolColBase', 'inpFolColTip',
+        'inpFolDens', 'inpFolClump', 'inpFolSpread', 'inpFolW', 'inpFolH', 'inpFolRound', 'inpFolTaper', 'inpFolGBlend', 'inpFolPfFreq', 'inpFolMatchCol',
+        'inpFolNoiseOn', 'inpFolNScale', 'inpFolHNoise', 'inpFolWNoise', 'inpFolTNoise', 'inpFolCNoise', 'inpFolSeed',
+        'inpFolWind', 'inpFolFlex', 'inpFolAvoid', 'inpFolMargin', 'inpFolMinCrushH'
+      ].forEach(id => {
+        if ($(id)) {
+          $(id).oninput = () => syncFol(false);
+          $(id).onchange = () => syncFol(false);
+        }
+      });
+
+      cont.querySelectorAll('[data-fol-preset]').forEach(btn => {
+        btn.onclick = () => {
+          const p = FOLIAGE_PRESETS[btn.dataset.folPreset];
+          if (!p) return;
+          pushUndoState('Пресет покрытия поверхности');
+          Object.assign(fd, JSON.parse(JSON.stringify(p)));
+          fd.coverSurface = true;
+          markFoliageDirty();
+          sfx.click?.();
+          _renderInspectorUICore();
+        };
+      });
+
+      if ($('btnFolOpenBrush')) {
+        $('btnFolOpenBrush').onclick = () => {
+          const fb = ensureFoliageBrush();
+          const copyKeys = [
+            'density', 'clumpSize', 'clumpSpread', 'bladeWidth', 'bladeHeight',
+            'cornerRoundness', 'tipTaper', 'groundBlend', 'colorBase', 'colorTip', 'noiseEnabled',
+            'heightNoise', 'widthNoise', 'tiltNoise', 'colorNoise', 'noiseScale',
+            'windStrength', 'bendFlex', 'avoidObstacles', 'avoidMargin', 'prefabFreqMult', 'matchSurfaceColor', 'minCrushHeight'
+          ];
+          for (const k of copyKeys) fb[k] = fd[k];
+          fb.mixPrefabs = JSON.parse(JSON.stringify(fd.mixPrefabs || []));
+          fb.mode = 'paint';
+          toggleFoliageBrush(true);
+        };
+      }
+
+      if ($('btnFolClearStamps')) {
+        $('btnFolClearStamps').onclick = () => {
+          pushUndoState('Очистка мазков кисти');
+          fd.paintedStamps = [];
+          syncBlockComponentsState(box);
+          markFoliageDirty();
+          sfx.oof?.();
+          _renderInspectorUICore();
+        };
+      }
+
+      if ($('btnFolAddMix')) {
+        $('btnFolAddMix').onclick = () => {
+          pushUndoState('Добавление примеси растения');
+          fd.mixPrefabs.push({
+            id: 'pf_' + Date.now(),
+            type: 'flower',
+            enabled: true,
+            ratePer100: 4.0,
+            scale: 1.0,
+            color: '#ffe066',
+            color2: '#2f9e44'
+          });
+          markFoliageDirty();
+          _renderInspectorUICore();
+        };
+      }
+
+      cont.querySelectorAll('[data-fol-mtype]').forEach(sel => {
+        sel.onchange = e => {
+          const pf = fd.mixPrefabs[+sel.dataset.folMtype];
+          if (!pf) return;
+          const val = e.target.value;
+          if (val.startsWith('bbm:')) {
+            pf.type = 'bbmodel';
+            pf.bbmodelId = val.slice(4);
+          } else {
+            pf.type = val;
+            delete pf.bbmodelId;
+            const d = BUILTIN_FOLIAGE_PREFABS.find(x => x.type === val);
+            if (d) { pf.color = d.defCol; pf.color2 = d.defCol2; }
+          }
+          markFoliageDirty();
+          _renderInspectorUICore();
+        };
+      });
+      cont.querySelectorAll('[data-fol-mc1]').forEach(el => {
+        el.oninput = e => { const pf = fd.mixPrefabs[+el.dataset.folMc1]; if (pf) { pf.color = e.target.value; markFoliageDirty(); } };
+      });
+      cont.querySelectorAll('[data-fol-mc2]').forEach(el => {
+        el.oninput = e => { const pf = fd.mixPrefabs[+el.dataset.folMc2]; if (pf) { pf.color2 = e.target.value; markFoliageDirty(); } };
+      });
+      cont.querySelectorAll('[data-fol-mrate]').forEach(el => {
+        el.oninput = e => {
+          const idx = +el.dataset.folMrate;
+          const pf = fd.mixPrefabs[idx];
+          if (!pf) return;
+          pf.ratePer100 = clamp(+e.target.value || 0, 0, 120);
+          const rng = cont.querySelector(`[data-fol-mrate-rng="${idx}"]`);
+          if (rng) rng.value = clamp(pf.ratePer100, 0.2, 40);
+          markFoliageDirty();
+        };
+      });
+      cont.querySelectorAll('[data-fol-mrate-rng]').forEach(el => {
+        el.oninput = e => {
+          const idx = +el.dataset.folMrateRng;
+          const pf = fd.mixPrefabs[idx];
+          if (!pf) return;
+          pf.ratePer100 = clamp(+e.target.value || 0, 0, 120);
+          const inp = cont.querySelector(`[data-fol-mrate="${idx}"]`);
+          if (inp) inp.value = pf.ratePer100;
+          markFoliageDirty();
+        };
+      });
+      cont.querySelectorAll('[data-fol-msc]').forEach(el => {
+        el.oninput = e => {
+          const idx = +el.dataset.folMsc;
+          const pf = fd.mixPrefabs[idx];
+          if (!pf) return;
+          pf.scale = clamp(+e.target.value || 1.0, 0.2, 3.5);
+          const rng = cont.querySelector(`[data-fol-msc-rng="${idx}"]`);
+          if (rng) rng.value = clamp(pf.scale, 0.2, 3.0);
+          markFoliageDirty();
+        };
+      });
+      cont.querySelectorAll('[data-fol-msc-rng]').forEach(el => {
+        el.oninput = e => {
+          const idx = +el.dataset.folMscRng;
+          const pf = fd.mixPrefabs[idx];
+          if (!pf) return;
+          pf.scale = clamp(+e.target.value || 1.0, 0.2, 3.5);
+          const inp = cont.querySelector(`[data-fol-msc="${idx}"]`);
+          if (inp) inp.value = pf.scale;
+          markFoliageDirty();
+        };
+      });
+      cont.querySelectorAll('[data-fol-mdel]').forEach(btn => {
+        btn.onclick = () => {
+          fd.mixPrefabs.splice(+btn.dataset.folMdel, 1);
+          markFoliageDirty();
+          _renderInspectorUICore();
+        };
+      });
+    }
+
     if (comps.script?.enabled) {
       if (!box.scriptData) box.scriptData = createDefaultScriptData('block');
       bindScriptAddonInspectorEvents(
@@ -5979,6 +6676,18 @@ function _renderInspectorUICore() {
           <input type="number" step="10" min="1" class="ed-inp" id="inpCharHp" value="${ent.hp ?? 100}" style="width:58px">
           <input type="number" step="10" min="1" class="ed-inp" id="inpCharMaxHp" value="${ent.maxHp ?? 100}" style="width:58px">
         </div>
+        ${(ent.isP || ent.isRemotePlayer) ? `
+          <div style="background:rgba(255,215,0,0.08);border:1px solid rgba(255,215,0,0.35);border-radius:7px;padding:5px 7px;display:flex;flex-direction:column;gap:4px">
+            <div class="prop-row">
+              <label style="flex:1;color:#ffd700;font-weight:800" title="Разрешить этому игроку переключать Режим Бога клавишей F9">👑 Разрешить Режим Бога [F9]</label>
+              <input type="checkbox" id="inpCharGodAllow" ${isPlayerGodModeAllowed(ent) ? 'checked' : ''}>
+            </div>
+            <div class="prop-row" ${isPlayerGodModeAllowed(ent) ? '' : 'hidden'}>
+              <label style="flex:1;color:#fef08a">⚡ Режим Бога активен</label>
+              <input type="checkbox" id="inpCharGodActive" ${isPlayerGodModeActive(ent) ? 'checked' : ''}>
+            </div>
+          </div>
+        ` : ''}
         ${ent.isP ? `
           <div class="prop-row">
             <label>Тип походки</label>
@@ -6017,6 +6726,24 @@ function _renderInspectorUICore() {
               <option value="freeze" ${ent.effectSource === 'freeze' ? 'selected' : ''}>❄️ Источник Заморозки</option>
             </select>
           </div>
+          ${(() => {
+            const defTh = getDefaultThermalSpecForTarget(ent);
+            const tVal = ent.tempSourceTempC ?? '';
+            const rVal = ent.tempSourceRadius ?? '';
+            return `
+              <div class="prop-row">
+                <label style="flex:1;color:#7dd3fc">🌡️ Источник температуры</label>
+                <input type="checkbox" id="inpCharTempSrcOn" ${ent.tempSourceEnabled ? 'checked' : ''}>
+              </div>
+              <div class="prop-row" id="rowCharTempSrc" ${(ent.tempSourceEnabled || defTh.enabled) ? '' : 'hidden'}>
+                <label title="Макс. температура в центре (°C) и радиус (м)">Центр °C / Рад.(м)</label>
+                <div class="vec3" style="grid-template-columns:1fr 1fr">
+                  <input type="number" step="5" min="-270" max="270" class="ed-inp" id="inpCharTempC" placeholder="${defTh.tempC}°C" value="${tVal}">
+                  <input type="number" step="1" min="1" max="80" class="ed-inp" id="inpCharTempR" placeholder="${defTh.radius}м" value="${rVal}">
+                </div>
+              </div>
+            `;
+          })()}
         ${!ent.isP && npcMods ? `
           <div class="prop-row" style="border-top:1px dashed #283147;padding-top:5px;margin-top:2px">
             <label style="flex:1;color:#ff6b6b" title="Если включено — после гибели NPC исчезает навсегда (не возрождается)">💀 Умирать навсегда</label>
@@ -6161,6 +6888,21 @@ function _renderInspectorUICore() {
       ent.hp = clamp(+$('inpCharHp').value || ent.maxHp, 1, ent.maxHp);
       if ($('inpCharWeight')) ent.weight = clamp(+$('inpCharWeight').value || 70, 5, 2000);
       if ($('inpCharEffSrc')) ent.effectSource = $('inpCharEffSrc').value;
+      if ($('inpCharTempSrcOn')) ent.tempSourceEnabled = $('inpCharTempSrcOn').checked;
+      if ($('inpCharTempC')) {
+        const raw = $('inpCharTempC').value.trim();
+        ent.tempSourceTempC = raw === '' ? null : clamp(Number(raw) || 0, -270, 270);
+      }
+      if ($('inpCharTempR')) {
+        const raw = $('inpCharTempR').value.trim();
+        ent.tempSourceRadius = raw === '' ? null : clamp(Number(raw) || 7, 1, 80);
+      }
+      if ($('rowCharTempSrc')) {
+        const defTh = getDefaultThermalSpecForTarget(ent);
+        $('rowCharTempSrc').hidden = !(ent.tempSourceEnabled || defTh.enabled);
+        if ($('inpCharTempC')) $('inpCharTempC').placeholder = `${defTh.tempC}°C`;
+        if ($('inpCharTempR')) $('inpCharTempR').placeholder = `${defTh.radius}м`;
+      }
       if (ent.isP) {
         ent.baseMaxHp = ent.maxHp;
         if ($('inpPlayerGait')) ent.gait = $('inpPlayerGait').value;
@@ -6174,7 +6916,7 @@ function _renderInspectorUICore() {
       }
       refreshEntityTagWithHP(ent);
     };
-    ['inpCharHpOn', 'inpCharHp', 'inpCharMaxHp', 'inpCharWeight', 'inpCharEffSrc', 'inpPlayerGait', 'inpCharWalkSpd', 'inpCharJumpPwr', 'inpCharMeleeDmg', 'inpCharCash'].forEach(id => {
+    ['inpCharHpOn', 'inpCharHp', 'inpCharMaxHp', 'inpCharWeight', 'inpCharEffSrc', 'inpCharTempSrcOn', 'inpCharTempC', 'inpCharTempR', 'inpPlayerGait', 'inpCharWalkSpd', 'inpCharJumpPwr', 'inpCharMeleeDmg', 'inpCharCash'].forEach(id => {
       if ($(id)) {
         $(id).oninput = syncCharStats;
         $(id).onchange = syncCharStats;

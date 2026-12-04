@@ -3,20 +3,18 @@
   "version": "1.0.0",
   "bin": "debix-launcher.js",
   "scripts": {
-    "build-exe": "pkg . --targets node18-win-x64 --output DebiX-Launcher.exe"
+    "build-exe": "npx @yao-pkg/pkg package.json --targets node22-win-x64 --build --output DebiX-Launcher.exe"
   },
   "dependencies": {
     "ws": "^8.23.0"
   },
   "pkg": {
-    "scripts": [
-      "lan-server.js"
-    ],
     "assets": [
       "launcher.html",
-      "lan-server.js",
-      "icon.png",
-      "node_modules/ws/**/*"
+      "icon.png"
+    ],
+    "targets": [
+      "node22-win-x64"
     ]
   },
   "devDependencies": {

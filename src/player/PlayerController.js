@@ -1,8 +1,8 @@
 ﻿// src/player/PlayerController.js
-import { S, $, clamp, coarse, showBanner } from '../core/State.js';
+import { S, $, clamp, coarse, showBanner, isPlayerGodModeAllowed, isPlayerGodModeActive } from '../core/State.js';
 import { cv, renderer, scene, camera, skyDome } from '../core/SceneManager.js';
 import { initAudio, sfx, syncAudioWithWorldSettings } from '../core/AudioEngine.js';
-import { updateParticles } from '../core/ParticleSystem.js';
+import { updateParticles, prewarmParticleSystem } from '../core/ParticleSystem.js';
 import { updateWorldLights, resetAllLogicRuntime } from '../core/WorldRegistry.js';
 import { initSerializerEvents, loadSavedStateOnBoot, switchGameTemplate } from '../core/Serializer.js';
 import {
@@ -65,9 +65,23 @@ import {
   triggerEntityEmote,
   stopEntityEmote
 } from '../core/CharacterRig.js';
-import { isEntityFrozen, isItemFrozen, updatePlayerStatusHUD } from '../core/StatusEffects.js';
-import { updateWeatherAndClouds } from '../core/WeatherAndClouds.js';
+import { isEntityFrozen, isItemFrozen, updatePlayerStatusHUD, clearTargetStatusEffects } from '../core/StatusEffects.js';
+import { updateWeatherAndClouds, prewarmWeatherAndClouds } from '../core/WeatherAndClouds.js';
 import { updateSurfaceWeatherLayer } from '../core/SurfaceWeatherLayer.js';
+import { prewarmSurfaceWeatherVisuals } from '../core/SurfaceWeatherVisuals.js';
+import { updateWaterAndOcean, prewarmWaterAndOcean, renderWaterDepthPass } from '../core/WaterAndOcean.js';
+import { updateRenderBatcher, prewarmRenderBatcher } from '../core/RenderBatcher.js';
+import { updateFluffyGasUniforms } from '../core/TextureFactory.js';
+import { updateSurfaceFoliage, prewarmSurfaceFoliage, clearSurfaceFoliageRuntime } from '../core/SurfaceFoliage.js';
+import {
+  isFoliageBrushActive,
+  toggleFoliageBrush,
+  ensureFoliageBrush,
+  handleFoliageBrushPointerDown,
+  handleFoliageBrushPointerMove,
+  handleFoliageBrushPointerUp,
+  handleFoliageBrushWheel
+} from '../studio/FoliageBrushTool.js';
 import { updateMediaSystem, toggleBlockMediaPlayback } from '../core/MediaSystem.js';
 import { exitCinemaMode, updateCinemaModeCamera } from '../core/MediaScreenUI.js';
 import { initPaintStudio2D, isPaintModalOpen } from '../studio/PaintStudio2D.js';
@@ -76,6 +90,16 @@ import {
   toggleMultiplayerModal,
   broadcastMultiplayerPacket
 } from '../core/MultiplayerManager.js';
+import {
+  initDebugProfiler,
+  toggleDebugProfiler,
+  toggleDebugCompactMode,
+  debugBeginFrame,
+  debugEndFrame,
+  debugBegin,
+  debugEnd,
+  debugRecordRenderStats
+} from '../core/DebugProfiler.js';
 
 let menuAngle = 0;
 
@@ -126,6 +150,7 @@ export function syncEmotesPanelActiveState() {
 
 export function playPlayerEmote(emoteId) {
   if (S.state !== 'play' || !S.player || S.playerDead) return;
+  if (isEntityFrozen(S.player)) return;
   initAudio();
   const prevEmote = S.player.activeEmote;
   const def = triggerEntityEmote(S.player, emoteId);
@@ -521,6 +546,7 @@ export function updateEditorCamera(dt) {
 }
 
 export function render(dt) {
+  const _dpCamT = debugBegin('camera');
   const player = S.player;
   if (S.state === 'play' && player) {
     if (S.playerDead && S.worldSettings.respawnMode === 'spectator') {
@@ -561,12 +587,65 @@ export function render(dt) {
     camera.lookAt(0, 6, -40);
   }
   skyDome.position.copy(camera.position);
+  debugEnd('camera', _dpCamT);
+
+  const _dpLightT = debugBegin('lights');
   updateWorldLights(camera.position);
-  renderer.render(scene, camera);
+  debugEnd('lights', _dpLightT);
+
+  const _dpCstrT = debugBegin('constraints');
   renderPhysicsConstraintsVisuals();
+  debugEnd('constraints', _dpCstrT);
+
+  const _dpRendT = debugBegin('render');
+  updateFluffyGasUniforms(S.time || performance.now() * 0.001);
+  updateRenderBatcher();
+  renderWaterDepthPass(renderer, scene, camera);
+  renderer.render(scene, camera);
+  debugRecordRenderStats();
+  debugEnd('render', _dpRendT);
+
   if (S.state === 'play') {
     syncGmodToolHUD();
   }
+}
+
+export function togglePlayerGodMode(forceState = null) {
+  const p = S.player;
+  if (S.state !== 'play' || !p || S.playerDead) return false;
+  if (!isPlayerGodModeAllowed(p)) {
+    sfx.oof?.();
+    showBanner('🔒 Режим Бога [F9] не разрешён для тебя! Включи разрешение в 3D Студии.', '#ffce3a');
+    return false;
+  }
+
+  const next = forceState !== null ? Boolean(forceState) : !p.godModeActive;
+  p.godModeActive = next;
+
+  if (next) {
+    p.hp = p.maxHp || 100;
+    p.oxygen = 100;
+    p.stamina = p.maxStamina || 100;
+    p.staminaExhausted = false;
+    p.ragdoll = null;
+    p.stunTimer = 0;
+    clearTargetStatusEffects(p);
+    sfx.checkpoint?.() || sfx.coil?.();
+    showBanner('👑 РЕЖИМ БОГА ВКЛ [F9]! Бессмертие + Полёт на [V]', '#ffd700');
+  } else {
+    if (p.isFlying) {
+      p.isFlying = false;
+      p.vy = 0;
+    }
+    sfx.click?.();
+    showBanner('🛡️ РЕЖИМ БОГА ВЫКЛ [F9]', '#cbd5e1');
+  }
+
+  refreshEntityTagWithHP(p);
+  updateShopUI();
+  updatePlayerStatusHUD();
+  if (window.__debixSendImmediateFullState) window.__debixSendImmediateFullState();
+  return true;
 }
 
 export function initInputControls() {
@@ -579,6 +658,21 @@ export function initInputControls() {
     if (e.code === 'Escape' && S.cinemaMode?.active) {
       e.preventDefault();
       exitCinemaMode();
+      return;
+    }
+    if (e.code === 'F8' && !e.repeat) {
+      e.preventDefault();
+      if (e.shiftKey) {
+        if (!S.debugProfiler?.enabled) toggleDebugProfiler(true);
+        toggleDebugCompactMode();
+      } else {
+        toggleDebugProfiler();
+      }
+      return;
+    }
+    if (e.code === 'F9' && !e.repeat && S.state === 'play' && S.player && !S.playerDead) {
+      e.preventDefault();
+      togglePlayerGodMode();
       return;
     }
     if (e.code === 'F2') {
@@ -597,6 +691,7 @@ export function initInputControls() {
 
     if (e.code === 'KeyB' && S.state === 'play' && !e.repeat) {
       e.preventDefault();
+      if (S.player && isEntityFrozen(S.player)) return;
       toggleEmotesPanel();
       return;
     }
@@ -616,10 +711,28 @@ export function initInputControls() {
       }
       if (isPaintModalOpen() || S.scriptModalOpen) return;
 
+      if (e.code === 'Escape' && isFoliageBrushActive()) {
+        e.preventDefault();
+        toggleFoliageBrush(false);
+        return;
+      }
       if (!S.rmbDown && !S.mmbDown) {
-        if (e.code === 'KeyW') { sfx.gizmoTick(); setGizmoMode('translate'); }
-        if (e.code === 'KeyE') { sfx.gizmoTick(); setGizmoMode('rotate'); }
-        if (e.code === 'KeyR') { sfx.gizmoTick(); setGizmoMode('scale'); }
+        if (e.code === 'KeyB' && !e.repeat) {
+          e.preventDefault();
+          sfx.gizmoTick();
+          toggleFoliageBrush();
+          return;
+        }
+        if (isFoliageBrushActive() && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
+          const fb = ensureFoliageBrush();
+          fb.radius = clamp(Number((fb.radius + (e.code === 'BracketRight' ? 0.35 : -0.35)).toFixed(2)), 0.25, 14.0);
+          if ($('fbRadius')) $('fbRadius').value = fb.radius;
+          if ($('fbRadiusTxt')) $('fbRadiusTxt').textContent = fb.radius.toFixed(2) + 'м';
+          return;
+        }
+        if (e.code === 'KeyW') { if (isFoliageBrushActive()) toggleFoliageBrush(false); sfx.gizmoTick(); setGizmoMode('translate'); }
+        if (e.code === 'KeyE') { if (isFoliageBrushActive()) toggleFoliageBrush(false); sfx.gizmoTick(); setGizmoMode('rotate'); }
+        if (e.code === 'KeyR') { if (isFoliageBrushActive()) toggleFoliageBrush(false); sfx.gizmoTick(); setGizmoMode('scale'); }
         if (e.code === 'KeyX') { sfx.gizmoTick(); toggleGizmoSpace(); }
         if (e.code === 'KeyG') { sfx.gizmoTick(); toggleGridSnap(); }
         if (e.code === 'KeyF') { sfx.click(); focusOnSelected(); }
@@ -655,19 +768,19 @@ export function initInputControls() {
     }
     if (e.code === 'KeyE') handleActionKeyE();
     if (e.code === 'KeyV' && !e.repeat && S.state === 'play' && S.player && !S.playerDead) {
-      const isSandbox = !S.gameMode || S.gameMode.id === 'sandbox_template' || S.worldSettings.allowFlight;
-      if (isSandbox) {
+      if (isPlayerGodModeActive(S.player)) {
         S.player.isFlying = !S.player.isFlying;
         S.player.vy = 0;
         sfx.coil?.();
         showBanner(
           S.player.isFlying
-            ? '🕊️ Режим полёта ВКЛ [V]! WASD — лететь · Пробел — вверх · Q/C — вниз · Shift — ускорение'
+            ? '🕊️ Режим полёта ВКЛ [V]! (Левитация) · WASD — лететь · Пробел — вверх · Q/C — вниз · Shift — ускорение'
             : '👟 Режим полёта ВЫКЛ [V]',
           S.player.isFlying ? '#56f0ff' : '#ffce3a'
         );
+        if (window.__debixSendImmediateFullState) window.__debixSendImmediateFullState();
       } else {
-        showBanner('⚠️ Полёт на [V] доступен только в режиме «Песочница»!', '#ffce3a');
+        showBanner('⚠️ Полёт на [V] доступен только в Режиме Бога [F9]!', '#ffce3a');
       }
     }
     if (e.code === 'KeyG') {
@@ -851,13 +964,17 @@ export function initInputControls() {
       return;
     }
     if (S.state !== 'edit') return;
+    if (handleFoliageBrushWheel(e)) {
+      e.preventDefault();
+      return;
+    }
     const fwd = new THREE.Vector3(
       -Math.sin(S.edYaw) * Math.cos(S.edPitch),
       Math.sin(S.edPitch),
       -Math.cos(S.edYaw) * Math.cos(S.edPitch)
     );
     S.edCamPos.addScaledVector(fwd, -Math.sign(e.deltaY) * 2.8);
-  }, { passive: true });
+  }, { passive: false });
 
   const isObjVisibleInHierarchy = obj => {
     let cur = obj;
@@ -1089,6 +1206,7 @@ export function initInputControls() {
         return;
       }
       if (e.button === 0) {
+        if (handleFoliageBrushPointerDown(e)) return;
         editPointerDownPos = { x: e.clientX, y: e.clientY };
         editPointerDownBtn = 0;
         return;
@@ -1155,6 +1273,9 @@ export function initInputControls() {
         S.edYaw -= (e.movementX || 0) * 0.0032;
         S.edPitch = clamp(S.edPitch - (e.movementY || 0) * 0.0032, -1.45, 1.45);
       }
+      if (!S.rmbDown && !S.mmbDown && !(e.buttons & 2) && !(e.buttons & 4)) {
+        handleFoliageBrushPointerMove(e);
+      }
       return;
     }
     if (e.pointerType === 'mouse') {
@@ -1207,6 +1328,10 @@ export function initInputControls() {
       if (e.button === 1 || !(e.buttons & 4)) S.mmbDown = false;
 
       if (e.button === 0) {
+        if (handleFoliageBrushPointerUp() || isFoliageBrushActive()) {
+          editPointerDownBtn = -1;
+          return;
+        }
         const wasDown = editPointerDownBtn === 0;
         editPointerDownBtn = -1;
 
@@ -1283,6 +1408,7 @@ export function loop(now) {
   requestAnimationFrame(loop);
   const dt = Math.min(0.05, (now - lastTime) / 1000);
   lastTime = now;
+  debugBeginFrame(now);
   try {
     if (S.state === 'play') {
       const prevEmote = S.player?.activeEmote;
@@ -1308,12 +1434,36 @@ export function loop(now) {
   } catch (err) {
     console.error('Ошибка в игровом цикле update:', err);
   }
+  let _dpT = debugBegin('weather');
   try { updateWeatherAndClouds(dt); } catch (err) { console.error('Ошибка WeatherAndClouds:', err); }
+  debugEnd('weather', _dpT);
+
+  _dpT = debugBegin('surfaceWeather');
   try { updateSurfaceWeatherLayer(dt); } catch (err) { console.error('Ошибка SurfaceWeatherLayer:', err); }
+  debugEnd('surfaceWeather', _dpT);
+
+  _dpT = debugBegin('water');
+  try { updateWaterAndOcean(dt); } catch (err) { console.error('Ошибка WaterAndOcean:', err); }
+  debugEnd('water', _dpT);
+
+  _dpT = debugBegin('foliage');
+  try { updateSurfaceFoliage(dt); } catch (err) { console.error('Ошибка SurfaceFoliage:', err); }
+  debugEnd('foliage', _dpT);
+
+  _dpT = debugBegin('particles');
   try { updateParticles(dt); } catch (err) { console.error('Ошибка Particles:', err); }
+  debugEnd('particles', _dpT);
+
+  _dpT = debugBegin('pets');
   try { updateAllPets(dt); } catch (err) { console.error('Ошибка Pets:', err); }
+  debugEnd('pets', _dpT);
+
+  _dpT = debugBegin('media');
   try { updateMediaSystem(dt); } catch (err) { console.error('Ошибка MediaSystem:', err); }
+  debugEnd('media', _dpT);
+
   render(dt);
+  debugEndFrame(now);
 }
 
 export function bootstrapGame(defaultTemplateId = 'heaven_queue') {
@@ -1339,10 +1489,30 @@ export function bootstrapGame(defaultTemplateId = 'heaven_queue') {
       setProgress(75, 'Настройка физики и сохранений...');
       initSerializerEvents();
       window.__debixUpdateShopUI = updateShopUI;
+      initDebugProfiler();
       initInputControls();
       initEmotesHUD();
       initMultiplayerSystem();
       loadSavedStateOnBoot();
+
+      // Прогреваем шейдеры погоды, луж/снега и частиц под экраном загрузки (убирает фриз 400+ мс в игре)
+      try {
+        const prewarmObjs = [
+          ...prewarmParticleSystem(),
+          ...prewarmWeatherAndClouds(),
+          ...prewarmSurfaceWeatherVisuals(),
+          ...prewarmWaterAndOcean(),
+          ...prewarmSurfaceFoliage(),
+          ...prewarmRenderBatcher()
+        ];
+        const prevVis = prewarmObjs.map(o => o.visible);
+        for (let i = 0; i < prewarmObjs.length; i++) prewarmObjs[i].visible = true;
+        renderer.compile(scene, camera);
+        for (let i = 0; i < prewarmObjs.length; i++) prewarmObjs[i].visible = prevVis[i];
+        clearSurfaceFoliageRuntime();
+      } catch (err) {
+        console.warn('Prewarm shaders skipped:', err);
+      }
 
       setTimeout(() => {
         setProgress(100, 'Готово!');

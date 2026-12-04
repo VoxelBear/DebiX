@@ -5,7 +5,10 @@ import {
   makePartMat,
   defaultFaceURL,
   setMeshFrontSprite,
-  createHaloSprite
+  createHaloSprite,
+  createParametricRoundedBoxGeometry,
+  applyRoundedBoxShader,
+  getSharedBevelDepthMaterial
 } from './TextureFactory.js';
 
 export const MAX_COSMETIC_PARTS = 64;
@@ -257,7 +260,7 @@ export function getSharedPrimitiveGeo(shape = 'box') {
   else if (shape === 'cone') geo = new THREE.ConeGeometry(0.4, 0.7, 14);
   else if (shape === 'torus') geo = new THREE.TorusGeometry(0.38, 0.08, 10, 18);
   else if (shape === 'plane') geo = new THREE.PlaneGeometry(0.8, 0.8);
-  else geo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+  else geo = createParametricRoundedBoxGeometry(0.5, 0.5, 0.5, 0);
   SHARED_GEO_CACHE[shape] = geo;
   return geo;
 }
@@ -266,7 +269,8 @@ export function getSharedPrimitiveMat(
   colorHex = '#ffce3a',
   emissiveHex = null,
   emissiveInt = 1.2,
-  isPseudo = false
+  isPseudo = false,
+  isBox = false
 ) {
   const normCol = (colorHex || '#ffce3a').toLowerCase();
   const normEm = emissiveHex ? emissiveHex.toLowerCase() : '';
@@ -274,7 +278,7 @@ export function getSharedPrimitiveMat(
     ? (isPseudo ? clamp(Number(emissiveInt || 1.4) * 2.5, 2.0, 7.5) : clamp(Number(emissiveInt || 1.4) * 1.5, 1.2, 5.0))
     : 0;
   const normInt = normEm ? effectiveInt.toFixed(2) : '0';
-  const key = `${normCol}|${normEm}|${normInt}|${isPseudo ? '1' : '0'}`;
+  const key = `${normCol}|${normEm}|${normInt}|${isPseudo ? '1' : '0'}|${isBox ? '1' : '0'}`;
   if (SHARED_MAT_CACHE[key]) return SHARED_MAT_CACHE[key];
 
   const mat = new THREE.MeshStandardMaterial({
@@ -286,6 +290,9 @@ export function getSharedPrimitiveMat(
   if (normEm) {
     mat.emissive.set(normEm);
     mat.emissiveIntensity = effectiveInt;
+  }
+  if (isBox) {
+    applyRoundedBoxShader(mat, { isCharacter: true, studTiling: false });
   }
   SHARED_MAT_CACHE[key] = mat;
   return mat;
@@ -1006,6 +1013,7 @@ export function buildItemGroup(item, opts = {}) {
       ? clamp(rawGlowInt * 2.5, 2.0, 7.5)
       : clamp(rawGlowInt * 1.5, 1.2, 5.0);
 
+    const isBoxPart = !pt.shape || pt.shape === 'box';
     let mat;
     if (pt.texDataURL) {
       mat = new THREE.MeshStandardMaterial({
@@ -1018,8 +1026,11 @@ export function buildItemGroup(item, opts = {}) {
         mat.emissive.set(glowHex);
         mat.emissiveIntensity = glowInt;
       }
+      if (isBoxPart) {
+        applyRoundedBoxShader(mat, { isCharacter: true, studTiling: false });
+      }
     } else {
-      mat = getSharedPrimitiveMat(pt.color || '#ffce3a', glowHex, glowInt, isPseudoSource);
+      mat = getSharedPrimitiveMat(pt.color || '#ffce3a', glowHex, glowInt, isPseudoSource, isBoxPart);
     }
 
     const mesh = new THREE.Mesh(geo, mat);
@@ -1034,6 +1045,9 @@ export function buildItemGroup(item, opts = {}) {
     mesh.userData.effectOwnerItem = item;
     mesh.userData.itemPartIdx = i;
     mesh.userData.isProjectilePart = isProjectile;
+    if (isBoxPart && !isProjectile && !isGlowing) {
+      mesh.customDepthMaterial = getSharedBevelDepthMaterial(true);
+    }
 
     if (pt.shape === 'none') {
       mesh.material = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, colorWrite: false });
@@ -1199,6 +1213,7 @@ export function buildPrimitiveMesh(part, item, partIdx, group) {
     ? clamp(rawGlowInt * 2.5, 2.0, 7.5)
     : clamp(rawGlowInt * 1.5, 1.2, 5.0);
 
+  const isBoxPart = !part.shape || part.shape === 'box';
   const mat = new THREE.MeshStandardMaterial({
     color: part.color || '#ffce3a',
     roughness: isPseudoSource ? 0.15 : 0.35,
@@ -1208,6 +1223,9 @@ export function buildPrimitiveMesh(part, item, partIdx, group) {
   if (isGlowing && glowHex) {
     mat.emissive.set(glowHex);
     mat.emissiveIntensity = glowInt;
+  }
+  if (isBoxPart) {
+    applyRoundedBoxShader(mat, { isCharacter: true, studTiling: false });
   }
 
   const mesh = new THREE.Mesh(geo, mat);
@@ -1225,6 +1243,9 @@ export function buildPrimitiveMesh(part, item, partIdx, group) {
   mesh.userData.effectOwnerItem = item;
   mesh.userData.cosmeticPartIdx = partIdx;
   mesh.userData.cosmeticGroup = group;
+  if (isBoxPart && !isGlowing) {
+    mesh.customDepthMaterial = getSharedBevelDepthMaterial(true);
+  }
 
   if (part.shape === 'none') {
     mesh.material = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false, colorWrite: false });
@@ -1315,6 +1336,50 @@ export function buildCustomCosmeticGroup(item) {
 // Оставляем алиас для обратной совместимости
 export const buildCustomCosmeticMesh = buildCustomCosmeticGroup;
 
+let _sharedR6Assets = null;
+function getSharedR6Assets() {
+  if (_sharedR6Assets) return _sharedR6Assets;
+  const legGeo = createParametricRoundedBoxGeometry(0.46, 0.95, 0.46, R6_PIVOTS.legCenterOffset);
+  const torsoGeo = createParametricRoundedBoxGeometry(0.98, 1.0, 0.48, R6_PIVOTS.torsoCenterOffset);
+  const armGeo = createParametricRoundedBoxGeometry(0.44, 0.96, 0.44, R6_PIVOTS.armCenterOffset);
+  const headGeo = createParametricRoundedBoxGeometry(0.68, 0.68, 0.68, R6_PIVOTS.headCenterOffset);
+
+  _sharedR6Assets = {
+    pickBoxGeo: new THREE.BoxGeometry(1.8, 2.45, 0.55),
+    pickBoxMat: new THREE.MeshBasicMaterial({
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      colorWrite: false
+    }),
+    legGeo,
+    torsoGeo,
+    armGeo,
+    headGeo,
+    hairGeo: createParametricRoundedBoxGeometry(0.76, 0.32, 0.76, 0),
+    brimGeo: new THREE.CylinderGeometry(0.55, 0.55, 0.08, 16),
+    hatTopGeo: new THREE.CylinderGeometry(0.38, 0.38, 0.48, 16),
+    crownGeo: new THREE.CylinderGeometry(0.42, 0.35, 0.28, 8),
+    glassesGeo: createParametricRoundedBoxGeometry(0.74, 0.18, 0.12, 0),
+    backpackGeo: createParametricRoundedBoxGeometry(0.68, 0.72, 0.32, 0),
+    swordGeo: createParametricRoundedBoxGeometry(0.14, 1.25, 0.06, 0),
+    haloGeo: new THREE.TorusGeometry(0.45, 0.055, 8, 20),
+    coilGeo: new THREE.TorusGeometry(0.28, 0.06, 8, 16),
+    wingGeo: createParametricRoundedBoxGeometry(0.85, 0.5, 0.1, 0),
+    crownMat: new THREE.MeshStandardMaterial({ color: 0xffd700, metalness: 0.6, roughness: 0.25 }),
+    glassesMat: applyRoundedBoxShader(new THREE.MeshLambertMaterial({ color: 0x111111 }), { isCharacter: true, studTiling: false }),
+    backpackMat: applyRoundedBoxShader(new THREE.MeshLambertMaterial({ color: 0xe67e22 }), { isCharacter: true, studTiling: false }),
+    swordMat: applyRoundedBoxShader(
+      new THREE.MeshStandardMaterial({ color: 0x56f0ff, metalness: 0.7, roughness: 0.2 }),
+      { isCharacter: true, studTiling: false }
+    ),
+    haloMat: new THREE.MeshBasicMaterial({ color: 0xffe64c }),
+    coilMat: new THREE.MeshBasicMaterial({ color: 0xff3e3e }),
+    wingMat: applyRoundedBoxShader(new THREE.MeshLambertMaterial({ color: 0xfff7cc, emissive: 0x554400 }), { isCharacter: true, studTiling: false })
+  };
+  return _sharedR6Assets;
+}
+
 export function createRobloxRig(preset, scale = 1, isAngel = false) {
   normalizeCharacterGripPoints(preset);
   const g = new THREE.Group();
@@ -1334,51 +1399,35 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
   const mLegL = makePartMat(cLegL);
   const mLegR = makePartMat(cLegR);
 
-  // Объёмный невидимый меш для мгновенного и надёжного клика по персонажу на любой дистанции
-  const pickBoxGeo = new THREE.BoxGeometry(1.8, 2.45, 0.55);
-  const pickBoxMat = new THREE.MeshBasicMaterial({
-    transparent: true,
-    opacity: 0,
-    depthWrite: false,
-    colorWrite: false
-  });
-  const charPickMesh = new THREE.Mesh(pickBoxGeo, pickBoxMat);
+  const R6 = getSharedR6Assets();
+
+  const charPickMesh = new THREE.Mesh(R6.pickBoxGeo, R6.pickBoxMat);
   charPickMesh.position.set(0, 1.225, 0);
+  charPickMesh.visible = S.state === 'edit';
   charPickMesh.userData.isCharPickMesh = true;
   charPickMesh.userData.isTransparentDefault = true;
   charPickMesh.userData.noCollider = true;
   g.add(charPickMesh);
 
-  // 1. Ноги: пивот в тазобедренном суставе (y = 0.95), геометрия смещена вниз на -0.475
-  // В локальном пространстве рига лицо смотрит в +Z, поэтому анатомическая ПРАВАЯ сторона персонажа — это -X, а ЛЕВАЯ — +X.
-  const legGeo = new THREE.BoxGeometry(0.46, 0.95, 0.46);
-  legGeo.translate(0, R6_PIVOTS.legCenterOffset, 0);
-  const legL = new THREE.Mesh(legGeo, mLegL);
+  const legL = new THREE.Mesh(R6.legGeo, mLegL);
   legL.position.set(0.25, R6_PIVOTS.hipY, 0);
   legL.userData.pivotOffsetY = R6_PIVOTS.legCenterOffset;
 
-  const legR = new THREE.Mesh(legGeo, mLegR);
+  const legR = new THREE.Mesh(R6.legGeo, mLegR);
   legR.position.set(-0.25, R6_PIVOTS.hipY, 0);
   legR.userData.pivotOffsetY = R6_PIVOTS.legCenterOffset;
   g.add(legL, legR);
 
-  // 2. Торс: пивот в пояснице (y = 0.95), геометрия смещена вверх на +0.50 (визуальный центр = 1.45)
-  const torsoGeo = new THREE.BoxGeometry(0.98, 1.0, 0.48);
-  torsoGeo.translate(0, R6_PIVOTS.torsoCenterOffset, 0);
-  const torso = new THREE.Mesh(torsoGeo, mTorso);
+  const torso = new THREE.Mesh(R6.torsoGeo, mTorso);
   torso.position.set(0, R6_PIVOTS.waistY, 0);
   torso.userData.pivotOffsetY = R6_PIVOTS.torsoCenterOffset;
   g.add(torso);
 
-  // 3. Руки: пивот в плечевом суставе (y = 1.83), геометрия смещена вниз на -0.38 (визуальный центр = 1.45)
-  // armR (ведущая правая рука) находится справа по взгляду со спины (-0.73 по X в локальных координатах рига)
-  const armGeo = new THREE.BoxGeometry(0.44, 0.96, 0.44);
-  armGeo.translate(0, R6_PIVOTS.armCenterOffset, 0);
-  const armL = new THREE.Mesh(armGeo, mArmL);
+  const armL = new THREE.Mesh(R6.armGeo, mArmL);
   armL.position.set(0.73, R6_PIVOTS.shoulderY, 0);
   armL.userData.pivotOffsetY = R6_PIVOTS.armCenterOffset;
 
-  const armR = new THREE.Mesh(armGeo, mArmR);
+  const armR = new THREE.Mesh(R6.armGeo, mArmR);
   armR.position.set(-0.73, R6_PIVOTS.shoulderY, 0);
   armR.userData.pivotOffsetY = R6_PIVOTS.armCenterOffset;
   g.add(armL, armR);
@@ -1390,54 +1439,70 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
   const carrySocket = new THREE.Group();
   g.add(carrySocket);
 
-  // X-Ray маркеры точек хвата персонажа для визуальной настройки в Студии
-  const handGripMarker = createXRayGripMarkerMesh('#00e676', 0.85);
-  handGripMarker.visible = false;
-  handGripMarker.userData.isCharHandGripMarker = true;
-  handGripMarker.traverse(o => {
-    o.userData.isCharHandGripMarker = true;
-    o.userData.markerGroup = handGripMarker;
-  });
-  armR.add(handGripMarker);
+  let handGripMarker = null;
+  let carryGripMarker = null;
+  let lastGripPreset = preset;
 
-  const carryGripMarker = createXRayGripMarkerMesh('#ff9f43', 1.05);
-  carryGripMarker.visible = false;
-  carryGripMarker.userData.isCharCarryGripMarker = true;
-  carryGripMarker.traverse(o => {
-    o.userData.isCharCarryGripMarker = true;
-    o.userData.markerGroup = carryGripMarker;
-  });
-  g.add(carryGripMarker);
+  function ensureGripMarkers() {
+    if (handGripMarker && carryGripMarker) return;
+    handGripMarker = createXRayGripMarkerMesh('#00e676', 0.85);
+    handGripMarker.visible = false;
+    handGripMarker.userData.isCharHandGripMarker = true;
+    handGripMarker.traverse(o => {
+      o.userData.isCharHandGripMarker = true;
+      o.userData.markerGroup = handGripMarker;
+    });
+    armR.add(handGripMarker);
+
+    carryGripMarker = createXRayGripMarkerMesh('#ff9f43', 1.05);
+    carryGripMarker.visible = false;
+    carryGripMarker.userData.isCharCarryGripMarker = true;
+    carryGripMarker.traverse(o => {
+      o.userData.isCharCarryGripMarker = true;
+      o.userData.markerGroup = carryGripMarker;
+    });
+    g.add(carryGripMarker);
+    syncGripSockets(lastGripPreset);
+  }
 
   function syncGripSockets(srcPreset = preset) {
+    lastGripPreset = srcPreset;
     normalizeCharacterGripPoints(srcPreset);
     const hp = srcPreset.handGripPoint;
     const cp = srcPreset.carryGripPoint;
 
     handGripSocket.position.set(hp.x, hp.y, hp.z);
     handGripSocket.rotation.set(hp.rx, hp.ry, hp.rz);
-    handGripMarker.position.set(hp.x, hp.y, hp.z);
-    handGripMarker.rotation.set(hp.rx, hp.ry, hp.rz);
-
     carrySocket.position.set(cp.x, cp.y, cp.z);
     carrySocket.rotation.set(cp.rx, cp.ry, cp.rz);
-    carryGripMarker.position.set(cp.x, cp.y, cp.z);
-    carryGripMarker.rotation.set(cp.rx, cp.ry, cp.rz);
+
+    if (handGripMarker) {
+      handGripMarker.position.set(hp.x, hp.y, hp.z);
+      handGripMarker.rotation.set(hp.rx, hp.ry, hp.rz);
+    }
+    if (carryGripMarker) {
+      carryGripMarker.position.set(cp.x, cp.y, cp.z);
+      carryGripMarker.rotation.set(cp.rx, cp.ry, cp.rz);
+    }
   }
   syncGripSockets(preset);
 
   function setGripMarkersVisible(visible) {
+    if (!visible && !handGripMarker && !carryGripMarker) return;
+    ensureGripMarkers();
     handGripMarker.visible = !!visible;
     carryGripMarker.visible = !!visible;
   }
 
   // 4. Голова: пивот в основании шеи (y = 1.98), геометрия смещена вверх на +0.34 (визуальный центр = 2.32)
-  const headGeo = new THREE.BoxGeometry(0.68, 0.68, 0.68);
-  headGeo.translate(0, R6_PIVOTS.headCenterOffset, 0);
-  const head = new THREE.Mesh(headGeo, mHead);
+  const head = new THREE.Mesh(R6.headGeo, mHead);
   head.position.set(0, R6_PIVOTS.neckY, 0);
   head.userData.pivotOffsetY = R6_PIVOTS.headCenterOffset;
   g.add(head);
+
+  const charDepthMat = getSharedBevelDepthMaterial(true);
+  legL.customDepthMaterial = legR.customDepthMaterial = torso.customDepthMaterial =
+    armL.customDepthMaterial = armR.customDepthMaterial = head.customDepthMaterial = charDepthMat;
 
   setMeshFrontSprite(head, preset.faceDataURL || limbTex.head || defaultFaceURL);
   if (limbTex.torso) setMeshFrontSprite(torso, limbTex.torso);
@@ -1452,7 +1517,8 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
   const aOff = R6_PIVOTS.armCenterOffset;
 
   const hairMat = new THREE.MeshLambertMaterial({ color: preset.hair || 0x7a421d });
-  const hair = new THREE.Mesh(new THREE.BoxGeometry(0.76, 0.32, 0.76), hairMat);
+  applyRoundedBoxShader(hairMat, { isCharacter: true, studTiling: false });
+  const hair = new THREE.Mesh(R6.hairGeo, hairMat);
   hair.position.set(0, hOff + 0.3, 0);
   hair.visible = !!preset.hair;
   hair.userData.noCollider = true;
@@ -1460,57 +1526,44 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
 
   const hatGroup = new THREE.Group();
   const hatMat = new THREE.MeshLambertMaterial({ color: preset.hat || 0x111111 });
-  const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 0.08, 16), hatMat);
+  const brim = new THREE.Mesh(R6.brimGeo, hatMat);
   brim.position.set(0, 0.36, 0);
-  const top = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.38, 0.48, 16), hatMat);
+  const top = new THREE.Mesh(R6.hatTopGeo, hatMat);
   top.position.set(0, 0.62, 0);
+  brim.userData.noCollider = true;
+  top.userData.noCollider = true;
   hatGroup.add(brim, top);
   hatGroup.position.set(0, hOff, 0);
   hatGroup.visible = !!preset.hat;
   hatGroup.userData.noCollider = true;
   head.add(hatGroup);
 
-  const crown = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.42, 0.35, 0.28, 8),
-    new THREE.MeshStandardMaterial({ color: 0xffd700, metalness: 0.6, roughness: 0.25 })
-  );
+  const crown = new THREE.Mesh(R6.crownGeo, R6.crownMat);
   crown.position.set(0, hOff + 0.46, 0);
   crown.visible = !!preset.crown;
   crown.userData.noCollider = true;
   head.add(crown);
 
-  const glasses = new THREE.Mesh(
-    new THREE.BoxGeometry(0.74, 0.18, 0.12),
-    new THREE.MeshLambertMaterial({ color: 0x111111 })
-  );
+  const glasses = new THREE.Mesh(R6.glassesGeo, R6.glassesMat);
   glasses.position.set(0, hOff + 0.06, 0.34);
   glasses.visible = !!preset.glasses;
   glasses.userData.noCollider = true;
   head.add(glasses);
 
-  const backpack = new THREE.Mesh(
-    new THREE.BoxGeometry(0.68, 0.72, 0.32),
-    new THREE.MeshLambertMaterial({ color: 0xe67e22 })
-  );
+  const backpack = new THREE.Mesh(R6.backpackGeo, R6.backpackMat);
   backpack.position.set(0, tOff + 0.03, -0.38);
   backpack.visible = !!preset.backpack;
   backpack.userData.noCollider = true;
   torso.add(backpack);
 
-  const sword = new THREE.Mesh(
-    new THREE.BoxGeometry(0.14, 1.25, 0.06),
-    new THREE.MeshStandardMaterial({ color: 0x56f0ff, metalness: 0.7, roughness: 0.2 })
-  );
+  const sword = new THREE.Mesh(R6.swordGeo, R6.swordMat);
   sword.position.set(0.2, tOff + 0.1, -0.32);
   sword.rotation.z = 0.55;
   sword.visible = !!preset.sword;
   sword.userData.noCollider = true;
   torso.add(sword);
 
-  const halo = new THREE.Mesh(
-    new THREE.TorusGeometry(0.45, 0.055, 8, 20),
-    new THREE.MeshBasicMaterial({ color: 0xffe64c })
-  );
+  const halo = new THREE.Mesh(R6.haloGeo, R6.haloMat);
   halo.rotation.x = Math.PI / 2;
   halo.position.set(0, hOff + 0.6, 0);
   halo.visible = isAngel || !!preset.halo;
@@ -1523,10 +1576,7 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
   haloAura.userData.noCollider = true;
   head.add(haloAura);
 
-  const coil = new THREE.Mesh(
-    new THREE.TorusGeometry(0.28, 0.06, 8, 16),
-    new THREE.MeshBasicMaterial({ color: 0xff3e3e })
-  );
+  const coil = new THREE.Mesh(R6.coilGeo, R6.coilMat);
   coil.position.set(0, aOff - 0.2, 0);
   coil.visible = !!preset.coil;
   coil.userData.noCollider = true;
@@ -1536,14 +1586,14 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
   wings.position.set(0, tOff + 0.15, -0.28);
   wings.visible = isAngel || !!preset.wings;
   wings.userData.noCollider = true;
-  const wGeo = new THREE.BoxGeometry(0.85, 0.5, 0.1);
-  const wMat = new THREE.MeshLambertMaterial({ color: 0xfff7cc, emissive: 0x554400 });
-  const wL = new THREE.Mesh(wGeo, wMat);
+  const wL = new THREE.Mesh(R6.wingGeo, R6.wingMat);
   wL.position.set(-0.55, 0.1, 0);
   wL.rotation.z = 0.3;
-  const wR = new THREE.Mesh(wGeo, wMat);
+  wL.userData.noCollider = true;
+  const wR = new THREE.Mesh(R6.wingGeo, R6.wingMat);
   wR.position.set(0.55, 0.1, 0);
   wR.rotation.z = -0.3;
+  wR.userData.noCollider = true;
   wings.add(wL, wR);
   torso.add(wings);
 
@@ -1616,6 +1666,7 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
 
   return {
     g,
+    charPickMesh,
     legL,
     legR,
     armL,
@@ -1625,8 +1676,8 @@ export function createRobloxRig(preset, scale = 1, isAngel = false) {
     sockets,
     handGripSocket,
     carrySocket,
-    handGripMarker,
-    carryGripMarker,
+    get handGripMarker() { ensureGripMarkers(); return handGripMarker; },
+    get carryGripMarker() { ensureGripMarkers(); return carryGripMarker; },
     syncGripSockets,
     setGripMarkersVisible,
     mHead,
@@ -1732,6 +1783,8 @@ export function triggerEntityAttack(ent, style = 'punch') {
 // Единый процедурный аниматор рига R6 с поддержкой удержания 1 рукой, переноски 2 руками, замаха и 12 жестов
 export function updateEntityAnimation(ent, dt, opts = {}) {
   if (!ent || !ent.rig) return;
+  // Замороженный персонаж замирает как ледяная статуя (убирает взгляд вверх-вниз и любую анимацию рига)
+  if ((ent.statusEffects?.freeze?.stacks || 0) > 0) return;
   const rig = ent.rig;
 
   // ФИЗИЧЕСКИЙ РЭГДОЛЛ R6 (падение, болтающиеся конечности и плавный подъём)
@@ -1886,9 +1939,16 @@ export function updateEntityAnimation(ent, dt, opts = {}) {
     headY = Math.sin(t * 1.1) * 0.05;
   }
 
-  // ТИПЫ ПОХОДКИ ПЕРСОНАЖА / NPC: 'normal' | 'monster' | 'levitate'
-  const gait = (S.state !== 'edit' && (ent.aiModules?.navigation?.gait || ent.gait)) || 'normal';
-  if (!ent.activeEmote && !inLiquid) {
+  // Плавное сглаживание перехода позиций суставов при взлёте и посадке
+  const isFlyingNow = Boolean(ent.isFlying);
+  if (ent._wasFlyingAnim !== isFlyingNow) {
+    ent._wasFlyingAnim = isFlyingNow;
+    ent._emotePosBlendT = Math.max(ent._emotePosBlendT || 0, 0.28);
+  }
+
+  // ТИПЫ ПОХОДКИ ПЕРСОНАЖА / NPC: в полёте принудительно 'levitate', вне полёта — выставленная игроком
+  const gait = (S.state !== 'edit' && (isFlyingNow ? 'levitate' : (ent.aiModules?.navigation?.gait || ent.gait))) || 'normal';
+  if (!ent.activeEmote && (!inLiquid || isFlyingNow)) {
     if (gait === 'monster') {
       if (ent._monsterSideSign === undefined) {
         ent._monsterSideSign = Math.random() < 0.5 ? -1 : 1;
@@ -2454,6 +2514,66 @@ export function updateEntityAnimation(ent, dt, opts = {}) {
     }
   }
 
+  // Процедурные анимации младших эффектов: дрожь (Холодно) и вялость (Тепло / Тошнота)
+  if (!ent.activeEmote && ent.statusEffects) {
+    const chillSt = ent.statusEffects.chill?.stacks || 0;
+    const warmthSt = ent.statusEffects.warmth?.stacks || 0;
+    const nauseaSt = ent.statusEffects.nausea?.stacks || 0;
+
+    if (chillSt > 0) {
+      const shiv = (chillSt / 5) * 0.085;
+      const f1 = Math.sin(t * 38 + (ent.x || 0));
+      const f2 = Math.cos(t * 47);
+      headY += f1 * shiv * 1.1;
+      headZ += f2 * shiv * 0.7;
+      torsoZ += f1 * shiv * 0.45;
+      armLZ += -0.06 * (chillSt / 5) + f2 * shiv * 0.7;
+      armRZ += 0.06 * (chillSt / 5) - f2 * shiv * 0.7;
+      armLX += f1 * shiv * 0.6;
+      armRX += -f1 * shiv * 0.6;
+    }
+
+    if (warmthSt > 0) {
+      // Лёгкая вялость от жары (без тряски)
+      const wF = warmthSt / 5;
+      torsoX += 0.065 * wF;
+      headX += 0.095 * wF + Math.sin(t * 1.5) * 0.02 * wF;
+      if (moving) {
+        armLX *= (1 - 0.18 * wF);
+        armRX *= (1 - 0.18 * wF);
+      }
+    }
+
+    if (nauseaSt > 0) {
+      // Вялость и болезненное покачивание от тошноты
+      const nF = nauseaSt / 5;
+      const sway = Math.sin(t * 2.5);
+      torsoX += 0.085 * nF;
+      torsoZ += sway * 0.055 * nF;
+      headX += 0.12 * nF;
+      headZ += -sway * 0.085 * nF;
+      if (moving) {
+        armLX *= (1 - 0.22 * nF);
+        armRX *= (1 - 0.22 * nF);
+      }
+    }
+
+    const coughBurst = ent.statusEffects.cough?.burstTimer || 0;
+    if (coughBurst > 0) {
+      // Приступ кашля от вулканического пепла: 2 толчка грудью и головой + рука ко рту
+      const p = clamp(1 - coughBurst / 0.52, 0, 1);
+      const env = Math.sin(p * Math.PI);
+      const spasm = Math.pow(Math.abs(Math.sin(p * Math.PI * 2)), 0.7) * env;
+      torsoX += 0.26 * spasm;
+      headX += 0.36 * spasm;
+      shoulderShiftZ += 0.09 * spasm;
+      if (!ent.carriedItem) {
+        armLX = armLX * (1 - env * 0.7) - 1.55 * env + 0.18 * spasm;
+        armLZ = armLZ * (1 - env * 0.7) - 0.48 * env;
+      }
+    }
+  }
+
   const blend = 1 - Math.exp(-18 * Math.max(0.001, dt));
 
   const transformTorsoOffset = (ox, oy, oz) => {
@@ -2744,10 +2864,15 @@ export function pushEntityChatBubble(ent, text, durationSec = 5.2) {
 }
 
 export function makeTagSprite(w = 400, h = 210, sx = 4.3, sy = 2.25) {
+  const vw = Math.max(380, w);
+  const vh = Math.max(200, h);
   const c = document.createElement('canvas');
-  c.width = Math.max(380, w);
-  c.height = Math.max(200, h);
+  c.width = 256;
+  c.height = 128;
   const t = new THREE.CanvasTexture(c);
+  t.generateMipmaps = false;
+  t.minFilter = THREE.LinearFilter;
+  t.magFilter = THREE.LinearFilter;
   const s = new THREE.Sprite(
     new THREE.SpriteMaterial({
       map: t,
@@ -2757,10 +2882,9 @@ export function makeTagSprite(w = 400, h = 210, sx = 4.3, sy = 2.25) {
     })
   );
   s.scale.set(Math.max(4.1, sx), Math.max(2.15, sy), 1);
-  // Привязываем нижний край спрайта к точке над головой, чтобы ник был высоко, а облачка чата росли вверх
   s.center.set(0.5, 0.12);
   s.renderOrder = 990;
-  s.userData = { c, g: c.getContext('2d'), t, last: '' };
+  s.userData = { c, g: c.getContext('2d'), t, vw, vh, last: '' };
   return s;
 }
 
@@ -2809,7 +2933,11 @@ export function updateTag(spr, rankText, nameText, chatText, isMe = false, hpInf
   spr.userData.last = key;
 
   const { c, g, t } = spr.userData;
+  const vw = spr.userData.vw || c.width;
+  const vh = spr.userData.vh || c.height;
   g.clearRect(0, 0, c.width, c.height);
+  g.save();
+  g.scale(c.width / vw, c.height / vh);
 
   // 1. Отрисовка до 3 облачков сообщений (снизу вверх: самое свежее над именем, предыдущие выше)
   const baseNameY = 148;
@@ -2836,12 +2964,12 @@ export function updateTag(spr, rankText, nameText, chatText, isMe = false, hpInf
 
     g.save();
     g.globalAlpha = alpha * (slotFromBottom === 0 ? 1.0 : slotFromBottom === 1 ? 0.92 : 0.82);
-    g.translate(c.width / 2, cy);
+    g.translate(vw / 2, cy);
     g.scale(scale, scale);
 
     g.font = '800 15.5px "Montserrat",sans-serif';
     const textMetrics = g.measureText(b.text);
-    const boxW = clamp(textMetrics.width + 32, 90, c.width - 16);
+    const boxW = clamp(textMetrics.width + 32, 90, vw - 16);
     const boxH = bubbleHeight;
 
     g.fillStyle = 'rgba(255, 255, 255, 0.96)';
@@ -2868,15 +2996,15 @@ export function updateTag(spr, rankText, nameText, chatText, isMe = false, hpInf
   const cleanRank = String(rankText || '').trim();
   const cleanName = String(nameText || '').trim();
   const label = cleanRank ? `${cleanRank} ${cleanName}` : cleanName;
-  g.strokeText(label, c.width / 2, baseNameY);
+  g.strokeText(label, vw / 2, baseNameY);
   g.fillStyle = isMe ? '#56f0ff' : '#ffe066';
-  g.fillText(label, c.width / 2, baseNameY);
+  g.fillText(label, vw / 2, baseNameY);
 
   // 3. Полоска здоровья (HP Bar)
   if (hpInfo && hpInfo.show) {
     const bw = 184;
     const bh = 18;
-    const bx = (c.width - bw) / 2;
+    const bx = (vw - bw) / 2;
     const by = baseNameY + 18;
     const ratio = clamp(hpInfo.hp / Math.max(1, hpInfo.maxHp), 0, 1);
     g.fillStyle = 'rgba(0,0,0,.82)';
@@ -2891,8 +3019,9 @@ export function updateTag(spr, rankText, nameText, chatText, isMe = false, hpInf
     }
     g.fillStyle = '#fff';
     g.font = '800 12px "Montserrat",sans-serif';
-    g.fillText(`${Math.ceil(hpInfo.hp)} / ${hpInfo.maxHp} HP`, c.width / 2, by + bh / 2 + 1);
+    g.fillText(`${Math.ceil(hpInfo.hp)} / ${hpInfo.maxHp} HP`, vw / 2, by + bh / 2 + 1);
   }
 
+  g.restore();
   t.needsUpdate = true;
 }

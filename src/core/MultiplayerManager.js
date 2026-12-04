@@ -1,5 +1,6 @@
 // src/core/MultiplayerManager.js
-import { S, $, clamp, showBanner } from './State.js';
+import { S, $, clamp, showBanner, isPlayerGodModeAllowed, isPlayerGodModeActive } from './State.js';
+import { getEffectStacks, notifyFrozenTargetHit, spawnFrozenShatter, clearTargetStatusEffects } from './StatusEffects.js';
 import { scene, updateSkybox } from './SceneManager.js';
 import {
   sfx,
@@ -2284,6 +2285,56 @@ export function disconnectMultiplayerNetwork(clearRemotes = true) {
   refreshServerBrowserListDOM();
 }
 
+export function setPlayerGodModePermission(targetPeerId, allowed, forceActive = null) {
+  if (!S.worldSettings.godModeAllowedPeers || typeof S.worldSettings.godModeAllowedPeers !== 'object') {
+    S.worldSettings.godModeAllowedPeers = {};
+  }
+  const allowBool = Boolean(allowed);
+  const isLocal = !targetPeerId || targetPeerId === 'local' || targetPeerId === S.mpState?.peerId;
+
+  if (isLocal) {
+    S.worldSettings.godModeAllowedLocal = allowBool;
+    if (S.mpState?.peerId) S.worldSettings.godModeAllowedPeers[S.mpState.peerId] = allowBool;
+    if (S.player) {
+      S.player.godModeAllowed = allowBool;
+      if (!allowBool) {
+        S.player.godModeActive = false;
+        if (S.player.isFlying) {
+          S.player.isFlying = false;
+          S.player.vy = 0;
+        }
+      } else if (forceActive !== null) {
+        S.player.godModeActive = Boolean(forceActive);
+        if (S.player.godModeActive) {
+          S.player.hp = S.player.maxHp || 100;
+          S.player.oxygen = 100;
+          clearTargetStatusEffects(S.player);
+        } else if (S.player.isFlying) {
+          S.player.isFlying = false;
+          S.player.vy = 0;
+        }
+      }
+      refreshEntityTagWithHP(S.player);
+    }
+    sendImmediateFullState();
+    return;
+  }
+
+  S.worldSettings.godModeAllowedPeers[targetPeerId] = allowBool;
+  const rem = S.remotePlayers?.[targetPeerId];
+  if (rem) {
+    rem.godModeAllowed = allowBool;
+    if (!allowBool) rem.godModeActive = false;
+    else if (forceActive !== null) rem.godModeActive = Boolean(forceActive);
+  }
+  broadcastMultiplayerPacket({
+    type: 'god_mode_permission',
+    targetPeerId,
+    allowed: allowBool,
+    forceActive
+  });
+}
+
 export function broadcastMultiplayerPacket(payload) {
   if (!payload) return;
   const packet = Object.assign({}, payload, {
@@ -2512,7 +2563,11 @@ function handleIncomingPacket(pkt, fromConnPeerId = null) {
     if (pkt.pitch !== undefined) rem.netPitch = Number(pkt.pitch) || 0;
     rem.moving = !!pkt.moving;
     rem.sprinting = !!pkt.sprinting;
+    rem.isFlying = !!pkt.isFlying;
     if (pkt.gait) rem.gait = pkt.gait;
+    if (pkt.godModeAllowed !== undefined) rem.godModeAllowed = !!pkt.godModeAllowed;
+    if (pkt.godModeActive !== undefined) rem.godModeActive = !!pkt.godModeActive;
+    if (pkt.freezeStacks !== undefined) rem.freezeStacks = Number(pkt.freezeStacks) || 0;
     rem.grounded = pkt.grounded !== undefined ? !!pkt.grounded : true;
     rem.inLiquid = !!pkt.inLiquid;
     rem.vy = Number(pkt.vy) || 0;
@@ -2690,14 +2745,23 @@ function handleIncomingPacket(pkt, fromConnPeerId = null) {
         npc.chat = pkt.chat;
         npc.chatT = 3.5;
       }
-      sfx.hit?.();
-      spawnDamageParticles(npc);
       if (pkt.fatal) {
-        sfx.oof?.();
-        spawnDeathShatter(npc);
+        if (pkt.frozen) {
+          spawnFrozenShatter(npc);
+          clearTargetStatusEffects(npc);
+        } else {
+          sfx.oof?.();
+          spawnDeathShatter(npc);
+        }
         npc._deadCooldown = 1.5;
         if (npc.rig?.g) npc.rig.g.visible = false;
         if (npc.tag) npc.tag.visible = false;
+      } else {
+        sfx.hit?.();
+        if (pkt.frozen || (npc.statusEffects?.freeze?.stacks || 0) > 0) {
+          notifyFrozenTargetHit(npc, 15);
+        }
+        spawnDamageParticles(npc);
       }
       refreshEntityTagWithHP(npc);
     }
@@ -2768,6 +2832,45 @@ function handleIncomingPacket(pkt, fromConnPeerId = null) {
   } else if (pkt.type === 'media_share_stop' && pkt.blockId) {
     const box = S.allBlocks.find(b => b && b.id === pkt.blockId);
     if (box) stopScreenShareForBlock(box, false);
+  } else if (pkt.type === 'god_mode_permission' && pkt.targetPeerId) {
+    if (!S.worldSettings.godModeAllowedPeers) S.worldSettings.godModeAllowedPeers = {};
+    S.worldSettings.godModeAllowedPeers[pkt.targetPeerId] = !!pkt.allowed;
+    if (pkt.targetPeerId === S.mpState.peerId && S.player) {
+      S.worldSettings.godModeAllowedLocal = !!pkt.allowed;
+      S.player.godModeAllowed = !!pkt.allowed;
+      if (!pkt.allowed) {
+        S.player.godModeActive = false;
+        if (S.player.isFlying) {
+          S.player.isFlying = false;
+          S.player.vy = 0;
+        }
+        showBanner('🔒 Доступ к Режиму Бога [F9] отозван!', '#ffce3a');
+      } else {
+        if (pkt.forceActive !== null && pkt.forceActive !== undefined) {
+          S.player.godModeActive = Boolean(pkt.forceActive);
+          if (S.player.godModeActive) {
+            S.player.hp = S.player.maxHp || 100;
+            S.player.oxygen = 100;
+            clearTargetStatusEffects(S.player);
+          } else if (S.player.isFlying) {
+            S.player.isFlying = false;
+            S.player.vy = 0;
+          }
+        }
+        showBanner('👑 Тебе разрешён Режим Бога! Нажми [F9] для переключения.', '#ffd700');
+      }
+      sendImmediateFullState();
+    } else if (S.remotePlayers[pkt.targetPeerId]) {
+      const targetRem = S.remotePlayers[pkt.targetPeerId];
+      targetRem.godModeAllowed = !!pkt.allowed;
+      if (!pkt.allowed) targetRem.godModeActive = false;
+      else if (pkt.forceActive !== null && pkt.forceActive !== undefined) {
+        targetRem.godModeActive = Boolean(pkt.forceActive);
+      }
+    }
+  } else if (pkt.type === 'player_shatter') {
+    if (pkt.frozen) spawnFrozenShatter(rem);
+    else spawnDeathShatter(rem);
   }
 }
 
@@ -2788,7 +2891,11 @@ export function sendImmediateFullState() {
     vy: p.vy,
     moving: false,
     sprinting: !!p.sprinting,
-    gait: p.gait || 'normal',
+    isFlying: !!p.isFlying,
+    gait: p.isFlying ? 'levitate' : (p.gait || 'normal'),
+    godModeAllowed: isPlayerGodModeAllowed(p),
+    godModeActive: isPlayerGodModeActive(p),
+    freezeStacks: getEffectStacks(p, 'freeze'),
     grounded: p.grounded,
     inLiquid: p.inLiquid,
     hp: p.hp,
@@ -2868,7 +2975,11 @@ export function updateMultiplayerRuntime(dt) {
         vy: Math.round((p.vy || 0) * 10) / 10,
         moving,
         sprinting: !!p.sprinting,
-        gait: p.gait || 'normal',
+        isFlying: !!p.isFlying,
+        gait: p.isFlying ? 'levitate' : (p.gait || 'normal'),
+        godModeAllowed: isPlayerGodModeAllowed(p),
+        godModeActive: isPlayerGodModeActive(p),
+        freezeStacks: getEffectStacks(p, 'freeze'),
         grounded: p.grounded,
         inLiquid: p.inLiquid,
         hp: Math.ceil(p.hp),
