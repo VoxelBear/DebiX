@@ -1,13 +1,13 @@
 {
   "app": "DebiX",
-  "version": "0.0.9.3",
-  "commitSha": "78384e48013ff4f7280aa3a93ba2834db54a71c9",
-  "timestamp": 1795775386726,
-  "notes": "Медиа-система, автозагрузка yt-dlp и исправления лаунчера",
+  "version": "0.1.0",
+  "commitSha": "19296b5faf3c866f46f0773b30d739281e7f854c",
+  "timestamp": 1796369119701,
+  "notes": "Обновление графики.Добавлены карты нормалей, шейдеры, новые текстуры, эффекты, освещение, материалы, погода, частицы. Повышение прозводительности. Поведение температуры и погоды, влияние на мир и игрока. Покрытия, кисти покрытий.",
   "files": {
     "index.html": {
-      "sha256": "6ff35e4355d0b4841e92504c39b4ed4dc5ca532891197c1b6b249bb0fbe0e770",
-      "size": 25309
+      "sha256": "ffe5dbb94cd639da90ee5918164e26879c67ba727c54b034a5a6c463567f5bad",
+      "size": 25544
     },
     "lan-server.js": {
       "sha256": "b37420eea598d38ba6f3ffbf5448d8d135091d45c17be736e13fcf17a9dc0d2f",
@@ -18,16 +18,16 @@
       "size": 24334
     },
     "package.json": {
-      "sha256": "55dec13d762d58e188cd1c6709d754ff33c8c703e48bd2b265bd75dbe075eb4e",
-      "size": 466
+      "sha256": "f948d5dc76ccdb4c195b611ac77529afb0bf648cd38a16ffbba9c4de78d6ba5b",
+      "size": 446
     },
     "css/base.css": {
       "sha256": "7f4a6f946b15b667a2a96b7d70375d307825fad5291b139f246e0c974cb48b43",
       "size": 4370
     },
     "css/hud.css": {
-      "sha256": "aac691ec9e2f98436a9a1498181e765ca303b10d44629456df824cd5369e379a",
-      "size": 11653
+      "sha256": "2a23061378c067659138fce20e602397c95ce7ac5c6a46ae5de0eb80af75de56",
+      "size": 19759
     },
     "css/studio.css": {
       "sha256": "19d41f757fea1a2b445da05afb22b1b9733277ca5c6f8d2979459f96dec471ad",
@@ -42,8 +42,12 @@
       "size": 17424
     },
     "src/core/CharacterRig.js": {
-      "sha256": "e1b7d157305c3e05fe27f86ab8cddc15ca826171fcf7ad9341c66eeec54cdf77",
-      "size": 116146
+      "sha256": "7ffc790cd8c5125704cae9b99ec36b1dd1dbc0234afe57297a00e4a49b342ce9",
+      "size": 120773
+    },
+    "src/core/DebugProfiler.js": {
+      "sha256": "dfa84c4c5683a17afc8b4489f3da3fbbefa4941e757e466f2ffa2889bde37227",
+      "size": 45427
     },
     "src/core/EntityManager.js": {
       "sha256": "4d7798e0abf79251a9cebab8c409e0ef693e6d91e7bd09b65e55af4716a8acdd",
@@ -58,97 +62,113 @@
       "size": 72406
     },
     "src/core/MultiplayerManager.js": {
-      "sha256": "5ffdfb3d5b21aae97f28117737c969b223de85a111b8023d4bf17cb6107cc170",
-      "size": 145802
+      "sha256": "9f50240575f92fadfe4f29e72d4767e61397f663b9bd0cc486ee0d7c6015a467",
+      "size": 150414
     },
     "src/core/ParticleSystem.js": {
-      "sha256": "17ebbec6a67ec8c96f55f297f8306d44ed9ce14849f5dec7d54b0ea31d2e5662",
-      "size": 12474
+      "sha256": "1efa9498509821d0f91006e7ca3a9bc7b7edfac1fb8ead1e517c61ca9998ddb8",
+      "size": 22198
+    },
+    "src/core/RenderBatcher.js": {
+      "sha256": "0882bbd1ebb59fd1bf6911417ae4090ce81e4168e47d219363e92fd535602e7a",
+      "size": 19564
     },
     "src/core/SceneManager.js": {
-      "sha256": "d577a6affcc4c1d65f86b164800bf0931af794777f4c01936da88e8b8db94f0e",
-      "size": 12389
+      "sha256": "32115219c0c2d0d6372d5669a5723c9264324de277b91c2c25f8ac4e303bbea1",
+      "size": 16118
     },
     "src/core/ScriptEngine.js": {
-      "sha256": "2b47824a43dfbf2f0f14a961c4ec8916f79a5de918fee78ee06a1f00123d9e05",
-      "size": 106755
+      "sha256": "a9dbaa9bacabc581a32d4451a8762e782164b9df25f2678d92b32d59250eda3f",
+      "size": 106898
     },
     "src/core/Serializer.js": {
-      "sha256": "d26d5639caa0314659d7057afb566dfe1eb5361d350841c23098540cab675c29",
-      "size": 57983
+      "sha256": "e29d61e957dfd26bc2c15915d2d617f20dd5aea21a0991034b8cca3f4977f317",
+      "size": 62446
     },
     "src/core/State.js": {
-      "sha256": "5352d307f7c51358ce96bf9b0a42052220ee592b685d9bc6eced72847bc4ca6e",
-      "size": 9041
+      "sha256": "aee4e8ee3e77d166cb2349a0dfa732ff4adf3824274666c68a6e25ad5415b3c4",
+      "size": 10536
     },
     "src/core/StatusEffects.js": {
-      "sha256": "5b6da3f3816f515cfb45cb6bcf376201726ef481f269a1613dfea4b9ce403d43",
-      "size": 48210
+      "sha256": "b0e557ca309947faada2f00e9e5731161fcf066164c7db57ee7d5973a0a4a429",
+      "size": 140771
+    },
+    "src/core/SurfaceFoliage.js": {
+      "sha256": "ad48c4a9868a89fda56e106e1b6e434663e2bd6ca54a4c4add54d8b29d5c00bc",
+      "size": 82402
     },
     "src/core/SurfaceWeatherLayer.js": {
-      "sha256": "3e67f94ae01ea86c4914cbea82a507d7512a973a6c8d14842e3733c78d4e3c5e",
-      "size": 46361
+      "sha256": "c42fca62be1454577a19dfee04c64187fdedcad4ecb12c2ea4428f4c5d9bd14a",
+      "size": 50604
     },
     "src/core/SurfaceWeatherVisuals.js": {
-      "sha256": "913f9eb47bbad2030a143174ef28efc3220e34dc04199aa08cbc91c362891f7c",
-      "size": 57174
+      "sha256": "79c8c362bab31cb42b3568b848b47d566e8f0f5c053262c2f413c6635838a874",
+      "size": 64089
     },
     "src/core/TextureFactory.js": {
-      "sha256": "47df6a52451392711d006bfa30f2c3e0ea9cb4ae627acc7b4bcba32dc56c5afd",
-      "size": 17245
+      "sha256": "b750499608edd9cb719c8ad7668308df718c716777634d1a3078e948a29ea393",
+      "size": 39301
+    },
+    "src/core/WaterAndOcean.js": {
+      "sha256": "fb11cdc800b150b26f9a81ce948c1ba04099e6f62292ab808d655de77bb412bd",
+      "size": 85314
     },
     "src/core/WeatherAndClouds.js": {
-      "sha256": "240d5fd539b2eea05eb380d654f72fbf5240d6506516d651b74651ca43095e99",
-      "size": 52183
+      "sha256": "92c2bc48d5101e0d6d69a7d4c8568cccdcb642a5111c07630e2effeab5fabe11",
+      "size": 63108
     },
     "src/core/WorldRegistry.js": {
-      "sha256": "2f335006639ae2d6b85ca81e77d5449f5fd0f23e33ca5cef3a94cae4b37a4869",
-      "size": 67626
+      "sha256": "4d24104f3d740028e89c36bd0e44b75d0b926092ea97f8e18aba1ce0c8020bb6",
+      "size": 73557
     },
     "src/games/HeavenQueueGame.js": {
-      "sha256": "3ce43a321418b1054c4900aec451042a514fbb73d23b90e34a9c1a9045352b60",
-      "size": 25761
+      "sha256": "032a900a481a2d0e66ba704a685c9d83b439e562e98a400eddfadc6867dadfcf",
+      "size": 27064
     },
     "src/games/SandboxGame.js": {
       "sha256": "dd52d25578dc02a45a21c8b0a56e894ea49fd87be4ff064200c1be1a04648c0b",
       "size": 3124
     },
     "src/player/LiquidCameraFilter.js": {
-      "sha256": "9c8dac1fa877ca11c6f29d75a5923ece102c44a8e36721f34e665cda5e9d518c",
-      "size": 14662
+      "sha256": "ba240b959850654907fe76cffc71af9247b7ffef6acdf24b8b9f10bdcee56740",
+      "size": 34085
     },
     "src/player/NpcTacticalAI.js": {
-      "sha256": "c78f227eae4d67e0d638276a0b186a0352a5338b9b979cf21caa8c84f46c1b9e",
-      "size": 44909
+      "sha256": "5dc0c8ea0a872f1cd35060d61a544e33df333dc0e999c58f353736cb40157c3e",
+      "size": 47214
     },
     "src/player/PhysicsAndCombat.js": {
-      "sha256": "19a5d51fdc87692246709966838cedd7e0e0b9558997a3287805e1676efcdbfc",
-      "size": 297555
+      "sha256": "99ccea1fff02bcdc42c5b6c0d170562c35a9b87e7831178352c1923f9e197399",
+      "size": 312102
     },
     "src/player/PlayerController.js": {
-      "sha256": "c3e2f37e01f6083adda6882b88feca42f35e0448b5b48291981c8a7ffade40a6",
-      "size": 49130
+      "sha256": "3191a5a0199c441742843557837f80da0c8d4bfb418941f296e785486eef4228",
+      "size": 55253
+    },
+    "src/studio/FoliageBrushTool.js": {
+      "sha256": "55f098e35989e875fff1c39ba2cefa47fe5e668284d3278c3810e4d3c128ae4e",
+      "size": 33039
     },
     "src/studio/HierarchyAndSpawn.js": {
       "sha256": "905a7152fb46737aa8e32bab88e2dc835f1604683733d3ced64c65b2b85acc2e",
       "size": 186688
     },
     "src/studio/InspectorPanel.js": {
-      "sha256": "ba0c19e0c38db710ffe454c6b1b0248cf968f8d22e6dd38d32f0606cc31d3df3",
-      "size": 387185
+      "sha256": "fff079cae1ea2d2ef1af47c92475c341a2d4697e2fd5b40d288b32affd01f82b",
+      "size": 431995
     },
     "src/studio/PaintStudio2D.js": {
       "sha256": "6ae5c93e0bf956d868105d141d003210d43d9c28740d4bdf658b6f369dc12f44",
       "size": 49095
     },
     "src/studio/StudioController.js": {
-      "sha256": "f24cf8d4edf3ef3d67534a638a1ab450c6a52db2741b7ae04975b77d05673733",
-      "size": 108733
+      "sha256": "211ed05971b082d8f590623cd107ed015e8a426ee2b1d5b95fae486b6621acb5",
+      "size": 110114
     },
     "src/studio/StudioGrid.js": {
       "sha256": "7013ca0b6fb4adc21eca7af0addeab3a824b9bc503e72f296f2668516de46eb4",
       "size": 17171
     }
   },
-  "signature": "PXij25wpANuKNvqUcWLI1phC2uuS4ND/rYUDdfaR/8GZ++ypiRzMWI9/sTd8z1bNbtR6utpjkUhhmyl9YZXQBQ=="
+  "signature": "hF1D5BiKt1eEbz+7xWYFG/3MfUc/5WxBeiH2yp6vfCqLe4Y5bCgSiwKGwabuvaYKJMVtY+L5xx5lwiZ3hrcmCw=="
 }
